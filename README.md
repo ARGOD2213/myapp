@@ -613,6 +613,7 @@ checks and the Docker image builds.
 | Business flows end to end | `ConnectOneApplicationTests.processesRechargePaymentRefundAndSubscriptionTransitions`, `protectsSeatReservationsAndProcessesBookingPaymentAndCancellation` |
 | Redis cache, eviction, fail-open | `RedisCacheTests.servesTheCatalogueFromRedisUntilItIsEvicted`, `theApiFailsOpenAndServesFromPostgres` |
 | Gateway correlation id | `CorrelationIdFilterTest` |
+| Gateway starts with the real application.yml and routes; `/api/**` is forwarded, other paths are not | `GatewayStartupTests` |
 | Rate limiting: 429 + Retry-After, per user / per IP / auth buckets, Redis-down behaviour | `RateLimitTests`, `RateLimiterTest` |
 
 ## 10. Not implemented / known limits

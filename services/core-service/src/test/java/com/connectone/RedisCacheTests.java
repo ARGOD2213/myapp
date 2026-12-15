@@ -66,9 +66,10 @@ class RedisCacheTests {
         @Test
         void servesTheCatalogueFromRedisUntilItIsEvicted() {
             cacheManager.getCache(CacheConfiguration.RECHARGE_PLANS).invalidate();
+            awaitCachedEntries(false, "cache empty before the test");
 
             var first = plans.searchAvailable(null, null, null, null);
-            assertThat(redis.keys("connectone-test:recharge-plans::*")).isNotEmpty();
+            awaitCachedEntries(true, "catalogue cached");
 
             // change the database behind the cache's back: the cached answer must still be returned
             assertThat(jdbc.update("UPDATE recharge_plan SET name = 'CHANGED-BEHIND-CACHE' WHERE plan_code = 'RCH-DAILY-1GB'")).isEqualTo(1);
@@ -79,20 +80,41 @@ class RedisCacheTests {
 
             // after eviction the fresh value is read and re-cached
             cacheManager.getCache(CacheConfiguration.RECHARGE_PLANS).invalidate();
-            assertThat(redis.keys("connectone-test:recharge-plans::*")).as("keys after clear").isEmpty();
+            awaitCachedEntries(false, "keys after clear");
             assertThat(plans.searchAvailable(null, null, null, null)).extracting("name").contains("CHANGED-BEHIND-CACHE");
             jdbc.update("UPDATE recharge_plan SET name = 'Daily 1 GB' WHERE plan_code = 'RCH-DAILY-1GB'");
 
             // an admin plan edit must evict the cached catalogue (after commit), not wait for the TTL
             plans.searchAvailable(null, null, null, null);
-            assertThat(redis.keys("connectone-test:recharge-plans::*")).isNotEmpty();
+            awaitCachedEntries(true, "catalogue cached");
             long actor = jdbc.queryForObject("SELECT id FROM app_user WHERE email = 'seed-admin@connectone.local'", Long.class);
             long planId = jdbc.queryForObject("SELECT id FROM recharge_plan WHERE plan_code = 'RCH-DAILY-1GB'", Long.class);
             admin.updateRechargePlan(actor, planId, new com.connectone.admin.dto.AdminDtos.RechargePlanRequest(
                     "RCH-DAILY-1GB", "Daily 1 GB", new java.math.BigDecimal("31.00"), 1, 1024L, 100, true));
-            assertThat(redis.keys("connectone-test:recharge-plans::*")).as("evicted by admin edit").isEmpty();
+            awaitCachedEntries(false, "evicted by admin edit");
             assertThat(plans.searchAvailable(null, null, null, null)).extracting("price").contains(new java.math.BigDecimal("31.00"));
             cacheManager.getCache(CacheConfiguration.RECHARGE_PLANS).invalidate();
+        }
+
+        /**
+         * A cache write or eviction is not always visible in Redis at the very moment the method returns (seen in CI), so the
+         * test polls for up to 5 seconds instead of asserting immediately. The behaviour under test is what ends up in Redis.
+         */
+        private void awaitCachedEntries(boolean expectEntries, String description) {
+            long deadline = System.currentTimeMillis() + 5_000;
+            while (true) {
+                boolean hasEntries = !redis.keys("connectone-test:recharge-plans::*").isEmpty();
+                if (hasEntries == expectEntries || System.currentTimeMillis() > deadline) {
+                    assertThat(hasEntries).as(description).isEqualTo(expectEntries);
+                    return;
+                }
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
         }
     }
 

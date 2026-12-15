@@ -1,5 +1,6 @@
 package com.connectone.notification.service;
 
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,6 +30,8 @@ public class NotificationStore {
 
     /**
      * Idempotent consumer: the unique index (customer_id, idempotency_key) makes a re-delivered event a no-op.
+     * INSERT ... ON CONFLICT DO NOTHING is atomic in PostgreSQL, so even two consumers handling the same event at the
+     * same moment store it once (no "check then insert" race).
      * @return true when a new notification was stored (and a delivery attempt made), false for a duplicate
      */
     @Transactional
@@ -104,10 +107,12 @@ public class NotificationStore {
 
     /** Simulated provider: succeeds unless connectone.notification.simulated-failure=true. */
     private void deliver(long id) {
+        // FOR UPDATE: the scheduled retry and a manual admin retry cannot deliver the same notification twice.
         Map<String, Object> row = jdbc.queryForMap("SELECT status, attempt_count FROM notification_record WHERE id = ? FOR UPDATE", id);
         int attempts = ((Number) row.get("attempt_count")).intValue();
-        if (!List.of("PENDING", "FAILED").contains(row.get("status")) || attempts >= MAX_ATTEMPTS) {
-            return;
+        boolean waitingForDelivery = "PENDING".equals(row.get("status")) || "FAILED".equals(row.get("status"));
+        if (!waitingForDelivery || attempts >= MAX_ATTEMPTS) {
+            return; // already SENT, or retries used up
         }
         if (!simulatedFailure) {
             jdbc.update("UPDATE notification_record SET status = 'SENT', attempt_count = attempt_count + 1, delivered_at = CURRENT_TIMESTAMP, "
@@ -118,27 +123,37 @@ public class NotificationStore {
         }
     }
 
+    /** Turns database rows (snake_case keys, SQL timestamps) into JSON-friendly maps (camelCase keys, LocalDateTime). */
     static List<Map<String, Object>> camel(List<Map<String, Object>> rows) {
-        List<Map<String, Object>> out = new ArrayList<>();
+        List<Map<String, Object>> converted = new ArrayList<>();
         for (Map<String, Object> row : rows) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            row.forEach((k, v) -> m.put(toCamel(k), v instanceof java.sql.Timestamp t ? t.toLocalDateTime() : v));
-            out.add(m);
+            Map<String, Object> jsonRow = new LinkedHashMap<>();
+            for (Map.Entry<String, Object> column : row.entrySet()) {
+                Object value = column.getValue();
+                if (value instanceof Timestamp timestamp) {
+                    value = timestamp.toLocalDateTime();
+                }
+                jsonRow.put(toCamel(column.getKey()), value);
+            }
+            converted.add(jsonRow);
         }
-        return out;
+        return converted;
     }
 
-    private static String toCamel(String snake) {
-        StringBuilder sb = new StringBuilder();
-        boolean up = false;
-        for (char c : snake.toCharArray()) {
-            if (c == '_') {
-                up = true;
+    /** created_at -> createdAt */
+    private static String toCamel(String snakeCase) {
+        StringBuilder camelCase = new StringBuilder();
+        boolean nextIsUpper = false;
+        for (char character : snakeCase.toCharArray()) {
+            if (character == '_') {
+                nextIsUpper = true;
+            } else if (nextIsUpper) {
+                camelCase.append(Character.toUpperCase(character));
+                nextIsUpper = false;
             } else {
-                sb.append(up ? Character.toUpperCase(c) : c);
-                up = false;
+                camelCase.append(character);
             }
         }
-        return sb.toString();
+        return camelCase.toString();
     }
 }

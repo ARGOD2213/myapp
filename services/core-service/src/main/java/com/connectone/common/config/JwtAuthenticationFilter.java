@@ -1,6 +1,7 @@
 package com.connectone.common.config;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.springframework.http.HttpHeaders;
@@ -39,11 +40,13 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             FilterChain filterChain) throws ServletException, IOException {
         String authorization = request.getHeader(HttpHeaders.AUTHORIZATION);
         if (authorization == null || !authorization.startsWith("Bearer ")) {
+            // No token: continue anonymously. Protected URLs are then rejected with 401 by the entry point.
             filterChain.doFilter(request, response);
             return;
         }
         ConnectOnePrincipal principal;
         try {
+            // Checks signature and expiry, and that the token was not revoked (logout) and the user is still active.
             principal = jwtTokenService.validateAccessToken(authorization.substring("Bearer ".length()));
         } catch (ApiException exception) {
             SecurityContextHolder.clearContext();
@@ -52,13 +55,16 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                             exception.getMessage()));
             return;
         }
-        List<SimpleGrantedAuthority> authorities = principal.roles().stream()
-                .map(role -> new SimpleGrantedAuthority("ROLE_" + role))
-                .toList();
-        java.util.ArrayList<SimpleGrantedAuthority> allAuthorities = new java.util.ArrayList<>(authorities);
-        principal.permissions().stream().map(SimpleGrantedAuthority::new).forEach(allAuthorities::add);
+        // Roles become ROLE_X authorities (for hasRole) and permissions stay as-is (for hasAuthority).
+        List<SimpleGrantedAuthority> authorities = new ArrayList<>();
+        for (String role : principal.roles()) {
+            authorities.add(new SimpleGrantedAuthority("ROLE_" + role));
+        }
+        for (String permission : principal.permissions()) {
+            authorities.add(new SimpleGrantedAuthority(permission));
+        }
         UsernamePasswordAuthenticationToken authentication =
-                new UsernamePasswordAuthenticationToken(principal, null, allAuthorities);
+                new UsernamePasswordAuthenticationToken(principal, null, authorities);
         authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
         SecurityContextHolder.getContext().setAuthentication(authentication);
         org.slf4j.MDC.put("userId", Long.toString(principal.userId()));

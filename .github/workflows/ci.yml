@@ -13,22 +13,6 @@ jobs:
   backend:
     name: Backend (build + tests on PostgreSQL)
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_DB: connectone_test
-          POSTGRES_USER: connectone_app
-          POSTGRES_PASSWORD: ci-only-password
-        ports: ["5434:5432"] # the test profile targets localhost:5434/connectone_test
-        options: >-
-          --health-cmd "pg_isready -U connectone_app -d connectone_test"
-          --health-interval 5s --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports: ["6380:6379"]
-    env:
-      CONNECTONE_DB_PASSWORD: ci-only-password
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -36,14 +20,14 @@ jobs:
           distribution: temurin
           java-version: "25"
           cache: maven
-      - name: Create the notification-service test database
-        run: PGPASSWORD=ci-only-password psql -h localhost -p 5434 -U connectone_app -d postgres -c 'CREATE DATABASE connectone_notifications_test'
-      - run: ./mvnw -B verify   # builds and tests core-service, notification-service (embedded Kafka) and api-gateway
+      # Integration tests start PostgreSQL 17 and Redis themselves with Testcontainers (Docker is preinstalled on
+      # GitHub-hosted runners) and Kafka in-JVM, so no service containers or secrets are needed here.
+      - run: ./mvnw -B verify
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: surefire-reports
-          path: target/surefire-reports
+          path: services/*/target/surefire-reports
 
   frontend:
     name: Frontend (typecheck, unit tests, build)
@@ -76,7 +60,7 @@ jobs:
           - { service: api-gateway, context: ., port: "18080" }
           - { service: frontend, context: frontend, port: "80" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:

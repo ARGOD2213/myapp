@@ -1,18 +1,16 @@
-# PostgreSQL integration-test profile. Uses the dedicated connectone_test database inside the ConnectOne
-# PostgreSQL container (port 5434). The schema is wiped and re-migrated at test start (see TestDatabaseConfiguration);
-# that code refuses to run against anything except connectone_test.
+# Integration-test profile. The datasource itself comes from TestDatabaseConfiguration (a Testcontainers PostgreSQL);
+# Flyway cleans and re-migrates that throw-away database when each test context starts.
 spring:
-  datasource:
-    url: jdbc:postgresql://localhost:5434/connectone_test
-    username: connectone_app
-    password: ${CONNECTONE_DB_PASSWORD}
   flyway:
     clean-disabled: false
+  kafka:
+    admin:
+      auto-create: false   # no broker in these tests: do not spend time trying to create topics
 
 connectone:
   outbox:
     relay:
-      enabled: false   # tests assert on the outbox table; OutboxRelayTests drives the relay explicitly
+      enabled: false   # tests assert on the outbox table; OutboxTests drives the relay explicitly
   jwt:
     secret: test-only-connectone-jwt-signing-secret-32-bytes-minimum
   otp:

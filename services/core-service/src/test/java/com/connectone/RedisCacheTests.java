@@ -16,13 +16,16 @@ import org.springframework.context.annotation.Import;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.GenericContainer;
 
 import com.connectone.common.cache.CacheConfiguration;
 import com.connectone.telecom.service.RechargePlanService;
 
 /**
- * Redis behaviour for the recharge-plan catalogue cache. Needs the connectone-redis container (port 6380) for the
- * "available" test (skipped otherwise); the "unavailable" test needs nothing and proves the API fails open.
+ * Redis behaviour for the recharge-plan catalogue cache. The "available" test runs against a real Redis started by
+ * Testcontainers; the "unavailable" test points at a port where nothing listens and proves the API fails open.
  */
 @Tag("redis")
 class RedisCacheTests {
@@ -37,10 +40,22 @@ class RedisCacheTests {
     }
 
     @Nested
-    @SpringBootTest(properties = {"spring.cache.type=redis", "spring.data.redis.port=6380", "spring.data.redis.database=15", "spring.cache.redis.key-prefix=connectone-test:"})
+    @SpringBootTest(properties = {"spring.cache.type=redis", "spring.data.redis.database=15", "spring.cache.redis.key-prefix=connectone-test:"})
     @ActiveProfiles("test")
     @Import(TestDatabaseConfiguration.class)
     class WhenRedisIsAvailable {
+
+        static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7-alpine").withExposedPorts(6379);
+
+        static {
+            REDIS.start();
+        }
+
+        @DynamicPropertySource
+        static void redisProperties(DynamicPropertyRegistry registry) {
+            registry.add("spring.data.redis.host", REDIS::getHost);
+            registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
+        }
 
         @Autowired RechargePlanService plans;
         @Autowired JdbcTemplate jdbc;
@@ -50,7 +65,6 @@ class RedisCacheTests {
 
         @Test
         void servesTheCatalogueFromRedisUntilItIsEvicted() {
-            assumeTrue(redisReachable(6380), "connectone-redis is not running on 6380");
             cacheManager.getCache(CacheConfiguration.RECHARGE_PLANS).invalidate();
 
             var first = plans.searchAvailable(null, null, null, null);

@@ -1,8 +1,5 @@
+# The datasource comes from TestDatabaseConfiguration (a Testcontainers PostgreSQL).
 spring:
-  datasource:
-    url: jdbc:postgresql://localhost:5434/connectone_notifications_test
-    username: connectone_app
-    password: ${CONNECTONE_DB_PASSWORD}
   flyway:
     clean-disabled: false
   kafka:

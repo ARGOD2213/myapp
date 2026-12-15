@@ -97,13 +97,20 @@ public class DevelopmentSeedRunner implements ApplicationRunner {
         ensureAudit(adminUser, "SYNTHETIC_SEED_APPLIED", "PLATFORM", "milestone-3");
     }
 
+    /**
+     * Safety net: synthetic seed data may only be written to a local ConnectOne database (connectone_dev or
+     * connectone_test on localhost, any port, so a Testcontainers database also qualifies), never to a shared one.
+     */
     private void validateSeedTarget() {
-        boolean connectOnePostgres = (datasourceUrl.equals("jdbc:postgresql://localhost:5434/connectone_dev")
-                || datasourceUrl.equals("jdbc:postgresql://localhost:5434/connectone_test"))
-                && "connectone_app".equals(datasourceUsername);
-        if (!connectOnePostgres) {
+        String urlWithoutParameters = datasourceUrl.split("\\?")[0];
+        boolean localHost = urlWithoutParameters.startsWith("jdbc:postgresql://localhost:")
+                || urlWithoutParameters.startsWith("jdbc:postgresql://127.0.0.1:");
+        boolean connectOneDatabase = urlWithoutParameters.endsWith("/connectone_dev")
+                || urlWithoutParameters.endsWith("/connectone_test");
+        boolean connectOneUser = "connectone_app".equals(datasourceUsername);
+        if (!localHost || !connectOneDatabase || !connectOneUser) {
             throw new IllegalStateException(
-                    "Seed mode is restricted to the dedicated ConnectOne PostgreSQL databases on port 5434");
+                    "Seed mode is restricted to the local ConnectOne databases connectone_dev and connectone_test");
         }
     }
 

@@ -92,7 +92,7 @@ Sign in at `/login`: `cust00001@connectone.test` (customer with a large history)
 ## 5. Tests
 
 ```powershell
-.\scripts\test.ps1                      # all backend tests (PostgreSQL connectone_test; Redis tests skip if Redis is down)
+.\scripts\test.ps1                      # all backend tests (Testcontainers starts PostgreSQL and Redis; Docker must run)
 .\scripts\test.ps1 'PostgresConcurrency*'
 cd frontend; npm test                   # frontend unit tests
 $env:E2E_PASSWORD = "<seed password>"; npm run e2e   # browser journeys (needs API + dataset + `npm run dev`)

@@ -464,7 +464,8 @@ sequenceDiagram
     participant N as PostgreSQL (notifications)
     S->>DB: BEGIN; update payment + recharge; INSERT outbox_event; COMMIT
     loop every 500 ms
-        R->>DB: SELECT ... WHERE published_at IS NULL FOR UPDATE SKIP LOCKED
+        R->>DB: SELECT ... WHERE published_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED
+        R->>DB: any OLDER unpublished row of the same customer outside my batch? then skip that customer this run
         R->>K: send(key = customer id) and wait for the ack (acks=all, idempotent producer)
         R->>DB: UPDATE outbox_event SET published_at = now()
     end
@@ -479,8 +480,21 @@ Why each step:
   run sends them; the API is not affected. Test: `OutboxTests.kafkaOutageLeavesRowsUnpublishedAndTheyAreSentAfterRecovery`.
 - **At-least-once**: a failure in the middle of a batch also rolls back the `published_at` of rows Kafka already has, so they are
   sent again and the consumer deduplicates them. Test: `OutboxTests.failureInTheMiddleOfABatchResendsTheWholeBatchAtLeastOnce`.
-- **Ordering**: one key per customer -> one partition -> that customer's events stay in order (with one relay instance).
-- **Several core-service instances**: `SKIP LOCKED` means two relays never send the same row at the same time.
+- **Several core-service instances, no double send**: `OutboxRelay.claimOldestUnpublishedRows()` uses `FOR UPDATE SKIP LOCKED`,
+  so a row locked by one relay is skipped by the others, and once that relay commits the row is already published.
+- **Several instances, per-customer order** (`OutboxRelay.publishBatch()` + `oldestUnpublishedRowOutsideBatch()`): `SKIP LOCKED`
+  alone would let relay B send customer 7's event #150 while relay A is still sending #5. So after claiming, a relay looks for an
+  older unpublished row of the same aggregate that is NOT in its batch (= held by another relay). If there is one, it skips that
+  aggregate (and its later rows) in this run. Each send waits for Kafka's ack before the row is marked published, so the older event
+  is in Kafka before the newer one can go. Key = aggregate id (customer id) -> one partition -> Kafka keeps that order.
+- **What is guaranteed**: per aggregate, the first copy of each event reaches the partition in id order, with any number of relays;
+  no row is sent by two relays at once. **What is not**: order across aggregates; order of two transactions of the same customer
+  that commit in the opposite order of their ids (a row is invisible until its transaction commits); and no duplicates: after a
+  half-failed batch the consumer can see 5, 6, 5, 6 (the repeats are dropped by the idempotency key). Consumer-side retries (DLT)
+  can also reorder delivery inside notification-service.
+- Tests: `OutboxTests.twoRelaysRunningAtTheSameTimeSendEachRowOnceAndKeepPerAggregateOrder` (two relays, batch size 5, forced to
+  overlap: 48 rows sent exactly once, per-aggregate order kept) and `relaySkipsAnAggregateWhoseOlderEventIsHeldByAnotherRelay`
+  (an older row locked by another transaction blocks only its own aggregate).
 
 ## 7. Cross-cutting concerns
 
@@ -563,6 +577,7 @@ checks and the Docker image builds.
 | Relay publishes in order, key = customer, marks rows published | `OutboxTests.relayPublishesInOrderWithTheCustomerAsKeyAndMarksRowsPublished` |
 | Kafka outage does not break the API; rows are retried | `OutboxTests.kafkaOutageLeavesRowsUnpublishedAndTheyAreSentAfterRecovery` |
 | At-least-once when a batch fails half-way | `OutboxTests.failureInTheMiddleOfABatchResendsTheWholeBatchAtLeastOnce` |
+| Two relays: no double send, per-aggregate order kept | `OutboxTests.twoRelaysRunningAtTheSameTimeSendEachRowOnceAndKeepPerAggregateOrder`, `relaySkipsAnAggregateWhoseOlderEventIsHeldByAnotherRelay` |
 | Consumer dedup, foreign events ignored, poison message to DLT | `KafkaRoundTripTests`, `NotificationServiceTests.redeliveringTheSameEventCreatesOneNotification`, `concurrentDuplicateDeliveriesStillCreateOneRow` |
 | Event contract matches what core publishes | `NotificationServiceTests.parsesTheExactEventCorePublishesAndToleratesNewFields`, `rejectsPayloadsMissingRequiredFields` |
 | Refunds never exceed the payment | `PostgresConcurrencyAndConstraintTests.concurrentRefundsNeverExceedThePaymentAmount` |
@@ -590,8 +605,9 @@ checks and the Docker image builds.
   limited), not per route, off by default outside docker-compose, and per-IP buckets trust `X-Forwarded-For`.
 - **notification-service does not check token revocation**: a logged-out access token still works there until it expires
   (at most 15 minutes); core-service rejects it immediately (training ticket CO-0070).
-- **Outbox ordering with several relays**: `SKIP LOCKED` prevents double sending, but two instances could publish one customer's
-  events out of order. The consumer does not depend on order today.
+- **Outbox ordering** is per aggregate only, and only by commit-visible id: two transactions of one customer that commit in the
+  opposite order of their ids can be published in commit order. While one relay holds an older event of a customer, the other relays
+  skip that customer, so a slow relay delays that customer's later events (by design).
 - **The outbox table is never cleaned up**; the partial index keeps the relay fast.
 - **One successful payment per recharge is enforced by V8, with one exception**: a database that already contains duplicate
   successful payments cannot get the index, so V8 only logs a WARNING there and creates nothing. The synthetic training dataset

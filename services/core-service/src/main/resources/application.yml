@@ -81,6 +81,7 @@ connectone:
     relay:
       enabled: ${CONNECTONE_OUTBOX_RELAY:true}
       interval-ms: 500
+      batch-size: 100   # rows claimed per run (SELECT ... LIMIT ? FOR UPDATE SKIP LOCKED)
   jwt:
     secret: ${CONNECTONE_JWT_SECRET:}
   otp:

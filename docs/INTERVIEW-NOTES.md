@@ -32,10 +32,15 @@ Test: `OutboxTests.failureInTheMiddleOfABatchResendsTheWholeBatchAtLeastOnce`.
 
 **Q: Why `SKIP LOCKED`?**
 With several core-service instances each relay locks the rows it is sending; others skip them instead of waiting or sending them
-twice. Trade-off: two relays can then send one customer's events out of order (listed under known limits).
+twice. On its own that could reorder one customer's events (relay B sends #150 while relay A still sends #5), so the relay also
+checks for an older unpublished row of the same aggregate outside its batch and skips that aggregate for this run
+(`OutboxRelay.oldestUnpublishedRowOutsideBatch()`). Test: `twoRelaysRunningAtTheSameTimeSendEachRowOnceAndKeepPerAggregateOrder`.
 
 **Q: How is ordering kept?**
 The record key is the customer id, so all of one customer's events land on one partition (the topic has 3) and are read in order.
+The relay sends one row at a time and waits for the ack, and never overtakes an older row of the same customer held by another relay.
+Not guaranteed: order across customers, order of two transactions that commit in the opposite order of their ids, and no duplicates
+(a half-failed batch is re-sent, so 5, 6, 5, 6 is possible; the consumer drops repeats by idempotency key).
 
 ## Consumer side: duplicates, retries, dead letters
 
@@ -186,7 +191,7 @@ for the real consumer, the dedup, the foreign-event filter and the dead-letter t
 ## Honest limits to mention
 
 - Rate limiting is a basic fixed window in core-service only; notification-service ignores token revocation.
-- Outbox order can break with several relays; published outbox rows are never deleted.
+- Outbox order is per customer and by commit-visible id only; published outbox rows are never deleted.
 - The one-success-per-recharge index is skipped on databases that already hold duplicates (and the training dataset drops it).
 - Only support tickets use the `version` column for optimistic locking.
 - The training backlog in `docs/tickets` contains deliberate bugs (see README section 10).

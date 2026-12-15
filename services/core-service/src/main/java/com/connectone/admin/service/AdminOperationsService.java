@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -169,10 +170,16 @@ public class AdminOperationsService {
             throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "Subscription payments cannot be reconciled manually");
         }
         boolean succeeded = "SUCCEEDED".equals(outcome);
-        jdbcTemplate.update(
-                "UPDATE payment_record SET status = ?, reconciliation_state = 'RECONCILED', "
-                        + "provider_reference = COALESCE(provider_reference, ?), failure_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                succeeded ? "SUCCEEDED" : "FAILED", "SIM-RECON-" + paymentId, succeeded ? null : "RECONCILED_AS_FAILED", paymentId);
+        try {
+            jdbcTemplate.update(
+                    "UPDATE payment_record SET status = ?, reconciliation_state = 'RECONCILED', "
+                            + "provider_reference = COALESCE(provider_reference, ?), failure_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    succeeded ? "SUCCEEDED" : "FAILED", "SIM-RECON-" + paymentId, succeeded ? null : "RECONCILED_AS_FAILED", paymentId);
+        } catch (DuplicateKeyException exception) {
+            // uq_payment_one_success_per_recharge (V8): another payment already paid for this recharge. Marking this one
+            // SUCCEEDED too would record a double charge; the operator should reconcile it as FAILED (and refund if needed).
+            throw new ApiException(HttpStatus.CONFLICT, "This recharge already has a successful payment; reconcile this payment as FAILED");
+        }
         if (payment.get("recharge_id") != null) {
             long rechargeId = ((Number) payment.get("recharge_id")).longValue();
             if (succeeded) {

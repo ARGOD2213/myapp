@@ -24,6 +24,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 
+import com.connectone.admin.service.AdminOperationsService;
 import com.connectone.booking.dto.BookingDtos.CreateRequest;
 import com.connectone.booking.service.BookingService;
 import com.connectone.common.exception.ApiException;
@@ -56,6 +57,7 @@ class PostgresConcurrencyAndConstraintTests {
     @Autowired PaymentExpiryJob expiryJob;
     @Autowired SupportService support;
     @Autowired CustomerSelfService selfService;
+    @Autowired AdminOperationsService adminOperations;
 
     // ------------------------------------------------------------------ fixtures
     record Customer(long userId, long customerId, long mobileId) {
@@ -215,6 +217,24 @@ class PostgresConcurrencyAndConstraintTests {
         // ...but more FAILED attempts for the same recharge are still allowed (the index is partial).
         jdbc.update("INSERT INTO payment_record (customer_id, recharge_id, amount, status, idempotency_key) VALUES (?, ?, 299.00, 'FAILED', ?)",
                 c.customerId(), rechargeId, "failed-" + UUID.randomUUID());
+    }
+
+    @Test
+    void reconcilingASecondPaymentOfAPaidRechargeAsSucceededIsRejected() {
+        Customer c = customer();
+        long paidPaymentId = succeededRechargePayment(c);
+        long rechargeId = jdbc.queryForObject("SELECT recharge_id FROM payment_record WHERE id = ?", Long.class, paidPaymentId);
+        long stuckPaymentId = jdbc.queryForObject(
+                "INSERT INTO payment_record (customer_id, recharge_id, amount, status, idempotency_key, reconciliation_state) "
+                        + "VALUES (?, ?, 299.00, 'PROCESSING', ?, 'RECONCILIATION_REQUIRED') RETURNING id",
+                Long.class, c.customerId(), rechargeId, "stuck-" + UUID.randomUUID());
+        long admin = jdbc.queryForObject("SELECT id FROM app_user WHERE email = 'seed-admin@connectone.local'", Long.class);
+
+        assertThatThrownBy(() -> adminOperations.reconcile(admin, stuckPaymentId, "SUCCEEDED", "provider says paid"))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.getStatus().value()).isEqualTo(409));
+        // reconciling it as FAILED is still possible
+        adminOperations.reconcile(admin, stuckPaymentId, "FAILED", "duplicate attempt");
+        assertThat(jdbc.queryForObject("SELECT status FROM payment_record WHERE id = ?", String.class, stuckPaymentId)).isEqualTo("FAILED");
     }
 
     @Test

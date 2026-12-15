@@ -413,7 +413,9 @@ or SUPPORT_AGENT + PAYMENT_MONITOR.
 **Reconcile** (body `{"outcome":"SUCCEEDED","note":"bank statement"}`): locks the payment, refuses if it is not waiting for
 reconciliation (409) or is a subscription payment (422), sets the outcome, moves the recharge or booking with guarded updates,
 releases the coupon on failure, and writes an outbox event and an audit row. A double click finds the payment already reconciled
-and gets 409. Test: `protectsAdminOperationsAndRedeemsCouponsOnce`.
+and gets 409. Reconciling a payment as SUCCEEDED when its recharge already has another successful payment hits the V8 unique
+index and answers 409 "reconcile this payment as FAILED" (no double charge is recorded). Tests:
+`protectsAdminOperationsAndRedeemsCouponsOnce`, `reconcilingASecondPaymentOfAPaidRechargeAsSucceededIsRejected`.
 
 ### 5.11 System
 
@@ -598,7 +600,7 @@ checks and the Docker image builds.
 | Refund idempotency | `sameIdempotencyKeyRefundIsAppliedOnceUnderConcurrency`, `refundIdempotencyKeyReusedWithADifferentAmountIsRejected` |
 | Payment callback idempotency | `duplicateCallbacksAreAppliedExactlyOnce` |
 | Recharge idempotency | `sameIdempotencyKeyRechargeCreatesOnePaymentUnderConcurrency` |
-| One successful payment per recharge (DB rule, 409) | `twoPaymentsOfOneRechargeConfirmedInParallelGiveExactlyOneSuccess`, `databaseRejectsASecondSuccessfulPaymentForTheSameRecharge` |
+| One successful payment per recharge (DB rule, 409) | `twoPaymentsOfOneRechargeConfirmedInParallelGiveExactlyOneSuccess`, `databaseRejectsASecondSuccessfulPaymentForTheSameRecharge`, `reconcilingASecondPaymentOfAPaidRechargeAsSucceededIsRejected` |
 | One seat, one customer | `onlyOneCustomerWinsTheSameSeat` |
 | Coupon limit under concurrency; rollback on a bad coupon | `couponUsageLimitHoldsUnderConcurrentRedemption`, `invalidCouponRollsBackTheWholeCheckout` |
 | One pending renewal | `concurrentRenewalsWithDistinctKeysCreateASinglePendingPayment` |
@@ -629,7 +631,6 @@ checks and the Docker image builds.
   successful payments cannot get the index, so V8 only logs a WARNING there and creates nothing. The synthetic training dataset
   (`scripts/dataset/large_dataset.sql`) drops the index on purpose, because it simulates history from before the rule (ticket
   CO-0015). Several FAILED/EXPIRED attempts per recharge are still allowed, and a REFUNDED payment does not count as a success.
-  Admin reconciliation hitting the index gets the generic 409 from `ApiExceptionHandler`.
 - **`version` columns** on other tables are incremented, but only support tickets use them for optimistic locking; everything else
   relies on row locks and status-guarded updates.
 - **Simulated providers**: payments, OTP delivery and notification delivery are fakes.

@@ -6,13 +6,13 @@
 |---|---|---|---|---|
 | **Unit** (no Spring, no DB) | `CheckoutCouponPricingTest`, `RateLimiterTest`, `frontend/src/format.test.ts` | none | `scripts\test.ps1 CheckoutCouponPricingTest` · `npm test` | 3 + 4 + 4 passed |
 | **API integration** (full Spring context + MockMvc) | `ConnectOneApplicationTests` (12 tests) | PostgreSQL 17 (Testcontainers) | `scripts\test.ps1 ConnectOneApplicationTests` | 12 passed |
-| **PostgreSQL concurrency & constraints** | `PostgresConcurrencyAndConstraintTests` (16 tests) | PostgreSQL 17 (Testcontainers) | `scripts\test.ps1 PostgresConcurrency*` | 16 passed |
+| **PostgreSQL concurrency & constraints** | `PostgresConcurrencyAndConstraintTests` (17 tests) | PostgreSQL 17 (Testcontainers) | `scripts\test.ps1 PostgresConcurrency*` | 17 passed |
 | **Redis** | `RedisCacheTests` (2) | PostgreSQL + Redis 7 (Testcontainers) DB 15, and a dead port for the fail-open case | `scripts\test.ps1 RedisCacheTests*` | 2 passed |
 | **Rate limiting** (full filter chain + real Redis) | `RateLimitTests` (3) | PostgreSQL + Redis 7 (Testcontainers) DB 14 | `scripts\test.ps1 RateLimitTests` | 3 passed |
 | **Browser E2E** (real UI → API → PostgreSQL) | `frontend/e2e/journeys.mjs` (23 steps) | `connectone_dev` + dataset | `npm run e2e` | 23/23, 0 server 5xx |
 | **Load** | `scripts/loadtest.mjs` | `connectone_dev` + dataset | `node scripts\loadtest.mjs` | see DEPLOYMENT_AND_OPERATIONS.md |
 
-Total backend: **56 tests, 0 failures** (core 46, notification 8, gateway 2; `./mvnw -B verify`). **There are no H2 tests any more**: H2 hid three PostgreSQL-only
+Total backend: **57 tests, 0 failures** (core 47, notification 8, gateway 2; `./mvnw -B verify`). **There are no H2 tests any more**: H2 hid three PostgreSQL-only
 production bugs (TAKEOVER_AUDIT F1/F2), so the suite runs on the real engine.
 
 ## Microservice tests (added with the notification-service extraction)

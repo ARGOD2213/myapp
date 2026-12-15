@@ -27,6 +27,7 @@ import org.springframework.test.context.ActiveProfiles;
 import com.connectone.booking.dto.BookingDtos.CreateRequest;
 import com.connectone.booking.service.BookingService;
 import com.connectone.common.exception.ApiException;
+import com.connectone.customer.service.CustomerSelfService;
 import com.connectone.payment.dto.PaymentDtos.ConfirmPaymentRequest;
 import com.connectone.payment.dto.PaymentDtos.RefundRequest;
 import com.connectone.payment.service.PaymentExpiryJob;
@@ -54,6 +55,7 @@ class PostgresConcurrencyAndConstraintTests {
     @Autowired SubscriptionService subscriptions;
     @Autowired PaymentExpiryJob expiryJob;
     @Autowired SupportService support;
+    @Autowired CustomerSelfService selfService;
 
     // ------------------------------------------------------------------ fixtures
     record Customer(long userId, long customerId, long mobileId) {
@@ -311,6 +313,25 @@ class PostgresConcurrencyAndConstraintTests {
         assertThat(outcome.unexpected).isEmpty();
         assertThat(outcome.ok.get()).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM payment_record WHERE subscription_id = ? AND status = 'INITIATED'", Integer.class, sub)).isEqualTo(1);
+    }
+
+    @Test
+    void numbersCanOnlyBeDisconnectedByTheirOwnerAndNotDuringARecharge() {
+        Customer owner = customer();
+        Customer stranger = customer();
+        recharges.initiate(owner.userId(), owner.mobileId(), planId(), "rk-" + UUID.randomUUID(), null); // PENDING recharge
+
+        // Someone else's number is 404 (not 409), so the stranger learns nothing about its recharges.
+        assertThatThrownBy(() -> selfService.disconnect(stranger.userId(), owner.mobileId()))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.getStatus().value()).isEqualTo(404));
+        assertThatThrownBy(() -> selfService.disconnect(owner.userId(), owner.mobileId()))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.getStatus().value()).isEqualTo(409));
+
+        jdbc.update("UPDATE recharge_transaction SET status = 'FAILED' WHERE mobile_number_id = ?", owner.mobileId());
+        selfService.disconnect(owner.userId(), owner.mobileId());
+        assertThat(jdbc.queryForObject("SELECT status FROM mobile_number WHERE id = ?", String.class, owner.mobileId())).isEqualTo("DISCONNECTED");
+        assertThatThrownBy(() -> selfService.disconnect(owner.userId(), owner.mobileId()))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.getStatus().value()).isEqualTo(404));
     }
 
     // ------------------------------------------------------------------ constraints, coupons, rollback, jobs

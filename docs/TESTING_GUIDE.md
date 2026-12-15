@@ -4,20 +4,21 @@
 
 | Type | Where | Database | Command | Last verified result (2026-12-15) |
 |---|---|---|---|---|
-| **Unit** (no Spring, no DB) | `CheckoutCouponPricingTest`, `frontend/src/format.test.ts` | none | `scripts\test.ps1 CheckoutCouponPricingTest` · `npm test` | 3 + 4 passed |
+| **Unit** (no Spring, no DB) | `CheckoutCouponPricingTest`, `RateLimiterTest`, `frontend/src/format.test.ts` | none | `scripts\test.ps1 CheckoutCouponPricingTest` · `npm test` | 3 + 4 + 4 passed |
 | **API integration** (full Spring context + MockMvc) | `ConnectOneApplicationTests` (12 tests) | PostgreSQL 17 (Testcontainers) | `scripts\test.ps1 ConnectOneApplicationTests` | 12 passed |
-| **PostgreSQL concurrency & constraints** | `PostgresConcurrencyAndConstraintTests` (13 tests) | PostgreSQL 17 (Testcontainers) | `scripts\test.ps1 PostgresConcurrency*` | 13 passed |
+| **PostgreSQL concurrency & constraints** | `PostgresConcurrencyAndConstraintTests` (16 tests) | PostgreSQL 17 (Testcontainers) | `scripts\test.ps1 PostgresConcurrency*` | 16 passed |
 | **Redis** | `RedisCacheTests` (2) | PostgreSQL + Redis 7 (Testcontainers) DB 15, and a dead port for the fail-open case | `scripts\test.ps1 RedisCacheTests*` | 2 passed |
+| **Rate limiting** (full filter chain + real Redis) | `RateLimitTests` (3) | PostgreSQL + Redis 7 (Testcontainers) DB 14 | `scripts\test.ps1 RateLimitTests` | 3 passed |
 | **Browser E2E** (real UI → API → PostgreSQL) | `frontend/e2e/journeys.mjs` (23 steps) | `connectone_dev` + dataset | `npm run e2e` | 23/23, 0 server 5xx |
 | **Load** | `scripts/loadtest.mjs` | `connectone_dev` + dataset | `node scripts\loadtest.mjs` | see DEPLOYMENT_AND_OPERATIONS.md |
 
-Total backend: **45 tests, 0 failures** (core 35, notification 8, gateway 2; `./mvnw -B verify`). **There are no H2 tests any more**: H2 hid three PostgreSQL-only
+Total backend: **56 tests, 0 failures** (core 46, notification 8, gateway 2; `./mvnw -B verify`). **There are no H2 tests any more**: H2 hid three PostgreSQL-only
 production bugs (TAKEOVER_AUDIT F1/F2), so the suite runs on the real engine.
 
 ## Microservice tests (added with the notification-service extraction)
 | Test | Proves |
 |---|---|
-| `core-service` `OutboxTests` | event rolled back with its transaction; relay publishes with customer key + headers and marks rows; Kafka outage leaves rows unpublished and they are sent after recovery |
+| `core-service` `OutboxTests` | event rolled back with its transaction; relay publishes with customer key + headers and marks rows; Kafka outage leaves rows unpublished and they are sent after recovery; a half-failed batch is re-sent; two relays at once send every row once and keep per-aggregate order; an older row held by another relay blocks only its own aggregate |
 | `notification-service` `NotificationServiceTests` | event contract parsing (tolerates new fields, rejects missing ones); duplicate and 8-way concurrent redelivery create one row; customers see only their own notifications; JWT checks (missing/expired/tampered/wrong role) |
 | `notification-service` `KafkaRoundTripTests` | real (in-JVM KRaft) Kafka: stored, redelivery deduplicated, foreign event types ignored, poison message lands on `.DLT` |
 | `scripts\smoke-events.mjs` | live pipeline through the gateway: recharge -> pay -> Kafka -> notification-service (measured 1.2 s) |

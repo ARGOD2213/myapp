@@ -28,7 +28,7 @@ flowchart LR
     G -->|/api/v1/notifications/**<br/>/api/v1/admin/notification-deliveries<br/>/api/v1/admin/notifications/**| N[notification-service :18082]
     G -->|every other /api/**| C[core-service :18081]
     C -->|business rows + outbox_event<br/>in one transaction| PC[(PostgreSQL<br/>connectone_dev)]
-    C -.->|optional cache| R[(Redis)]
+    C -.->|optional cache + rate-limit counters| R[(Redis)]
     PC -->|OutboxRelay polls<br/>unpublished rows| K{{Kafka<br/>connectone.events.v1}}
     K -->|NotificationEventListener| N
     K -.->|after 3 failed retries| DLT{{connectone.events.v1.DLT}}
@@ -55,7 +55,8 @@ database. The unique index on `(customer_id, idempotency_key)` makes repeated de
 
 **PostgreSQL**. Database per service: the two services never read each other's tables.
 
-**Redis** (optional). Caches `GET /api/v1/recharge-plans`. If Redis is down, the API keeps answering from PostgreSQL.
+**Redis** (optional). Caches `GET /api/v1/recharge-plans` and, when rate limiting is on, holds the per-caller request counters
+(section 7.1). If Redis is down, the API keeps answering from PostgreSQL and the limiter fails open (by default).
 
 ## 3. Project structure
 

@@ -99,20 +99,39 @@ public class SupportService {
         if (validAgent == null || validAgent == 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Assigned user is not an active support agent");
         }
-        jdbcTemplate.update(
-                "UPDATE support_ticket SET assigned_user_id = ?, updated_at = CURRENT_TIMESTAMP, "
-                        + "version = version + 1 WHERE id = ?",
-                request.agentUserId(), ticketId);
-        if (ticketExists(ticketId) == 0) {
-            throw new ApiException(HttpStatus.NOT_FOUND, "Support ticket was not found");
+        int updated;
+        if (request.expectedVersion() == null) {
+            updated = jdbcTemplate.update(
+                    "UPDATE support_ticket SET assigned_user_id = ?, updated_at = CURRENT_TIMESTAMP, "
+                            + "version = version + 1 WHERE id = ?",
+                    request.agentUserId(), ticketId);
+        } else {
+            // Optimistic locking: the UPDATE only matches if nobody changed the ticket since the client read it.
+            // No row lock is held while the agent looks at the screen; a conflict is detected at write time instead.
+            updated = jdbcTemplate.update(
+                    "UPDATE support_ticket SET assigned_user_id = ?, updated_at = CURRENT_TIMESTAMP, "
+                            + "version = version + 1 WHERE id = ? AND version = ?",
+                    request.agentUserId(), ticketId, request.expectedVersion());
+        }
+        if (updated == 0) {
+            if (ticketExists(ticketId) == 0) {
+                throw new ApiException(HttpStatus.NOT_FOUND, "Support ticket was not found");
+            }
+            throw new ApiException(HttpStatus.CONFLICT, "Ticket was changed by someone else; reload it and try again");
         }
         historyEvent(ticketId, actorId, "ASSIGNED", "Ticket assigned to support agent");
         auditService.record(actorId, "TICKET_ASSIGNED", "SUPPORT_TICKET", ticketId);
     }
 
     @Transactional
-    public void transition(long actorId, long ticketId, String nextStatus) {
+    public void transition(long actorId, long ticketId, String nextStatus, Long expectedVersion) {
+        // FOR UPDATE: two agents changing the status at the same moment are applied one after the other.
         Map<String, Object> ticket = findTicket(actorId, ticketId, true, true);
+        long currentVersion = ((Number) ticket.get("version")).longValue();
+        // Optimistic check on top of the row lock: rejects a change based on an old screen (lost update).
+        if (expectedVersion != null && expectedVersion != currentVersion) {
+            throw new ApiException(HttpStatus.CONFLICT, "Ticket was changed by someone else; reload it and try again");
+        }
         String current = (String) ticket.get("status");
         boolean allowed = switch (current) {
             case "OPEN" -> List.of("IN_PROGRESS", "WAITING").contains(nextStatus);
@@ -134,7 +153,7 @@ public class SupportService {
         if ("RESOLVED".equals(nextStatus) || "CLOSED".equals(nextStatus)) {
             notifications.enqueue(((Number) ticket.get("customer_id")).longValue(), "SUPPORT_TICKET_UPDATED",
                     "Support request updated", "Your support ticket status is " + nextStatus + ".",
-                    "ticket-" + ticketId + "-" + nextStatus + "-" + ((Number) ticket.get("version")).longValue());
+                    "ticket-" + ticketId + "-" + nextStatus + "-" + currentVersion);
         }
     }
 

@@ -106,7 +106,7 @@ public class SupportController {
             @PathVariable long ticketId,
             @Valid @RequestBody TransitionRequest request) {
         requireAgent(principal);
-        service.transition(principal.userId(), ticketId, request.status());
+        service.transition(principal.userId(), ticketId, request.status(), request.expectedVersion());
     }
 
     private boolean isAgent(ConnectOnePrincipal principal) {

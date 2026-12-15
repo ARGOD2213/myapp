@@ -18,9 +18,14 @@ public final class SupportDtos {
     public record CommentRequest(@NotBlank @Size(max = 2000) String body, boolean internal) {
     }
 
-    public record TransitionRequest(@NotBlank String status) {
+    /**
+     * expectedVersion is optional. When sent (the "version" the client read from GET /tickets/{id}), the change is
+     * rejected with 409 if someone else changed the ticket in between (optimistic locking, prevents lost updates).
+     */
+    public record TransitionRequest(@NotBlank String status, Long expectedVersion) {
     }
 
-    public record AssignmentRequest(long agentUserId) {
+    /** expectedVersion: optional optimistic-locking check, same meaning as in TransitionRequest. */
+    public record AssignmentRequest(long agentUserId, Long expectedVersion) {
     }
 }

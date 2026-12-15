@@ -108,7 +108,7 @@ scripts/           dev-infra.ps1, start-all.ps1, test.ps1, smoke-events.mjs, see
 | `mobile_number` | customer_id, phone_number, status, is_primary | `phone_number UNIQUE`. Partial unique index `uq_mobile_primary_per_customer` (`WHERE is_primary`) allows at most one primary number per customer. The row is locked by recharge and by disconnect. |
 | `recharge_plan`, `subscription_plan` | plan_code, price, validity / billing days | `plan_code UNIQUE`, `price > 0` CHECK. |
 | `recharge_transaction` | customer_id, mobile_number_id, plan_id, amount, status, idempotency_key | **`idempotency_key UNIQUE`**: a retried recharge can never create a second row. |
-| `payment_record` | customer_id, recharge_id / booking_id / subscription_id, amount, status, idempotency_key, reconciliation_state | **`idempotency_key UNIQUE`**; a CHECK that exactly one business record is linked; `provider_reference UNIQUE`. Locked `FOR UPDATE` by confirm, refund and reconcile. |
+| `payment_record` | customer_id, recharge_id / booking_id / subscription_id, amount, status, idempotency_key, reconciliation_state | **`idempotency_key UNIQUE`**; a CHECK that exactly one business record is linked; `provider_reference UNIQUE`; **partial unique index `uq_payment_one_success_per_recharge (recharge_id) WHERE status = 'SUCCEEDED'`** (V8) = a recharge can never be charged twice successfully, whoever writes the row. Locked `FOR UPDATE` by confirm, refund and reconcile. |
 | `payment_callback` | callback_id (primary key), payment_id, outcome | **Primary key on `callback_id`**: a provider callback is applied once, however often it arrives. |
 | `refund_record` | payment_id, amount, status, idempotency_key | **`idempotency_key UNIQUE`**: a double-clicked refund creates one refund. |
 | `customer_subscription`, `subscription_event` | status, starts_at, expires_at, version | CHECK `expires_at > starts_at`; index `idx_subscription_expiry (status, expires_at)` for the expiry job. |
@@ -249,11 +249,17 @@ Flow: `PaymentController.confirm()` -> `PaymentService.confirm()` -> `SimulatedP
 2. **Callback idempotency**: a known `callbackId` returns the current state (same payment and outcome) or 409 (reused for something
    else). `payment_callback.callback_id` is the primary key.
 3. The payment must be INITIATED (else 409).
-4. Records the callback, sets SUCCEEDED or FAILED, and moves the linked record with **guarded updates**
+4. Records the callback, sets SUCCEEDED or FAILED (`updatePaymentStatus()`), and moves the linked record with **guarded updates**
    (`... WHERE status = 'PENDING'`). 0 rows changed -> 409 and the whole confirmation rolls back.
+   If another payment of the same recharge is already SUCCEEDED, the V8 unique index rejects the UPDATE;
+   `updatePaymentStatus()` catches the `DuplicateKeyException` and answers **409 "This recharge already has a successful payment"**.
 5. Writes the notification event into the outbox with a deterministic idempotency key.
 - **Duplicates under concurrency**: `duplicateCallbacksAreAppliedExactlyOnce` sends 8 identical callbacks in parallel -> all 200,
   one `payment_callback` row, one outbox event.
+- **Two payments, one recharge**: `twoPaymentsOfOneRechargeConfirmedInParallelGiveExactlyOneSuccess` creates a second INITIATED
+  payment for the same recharge and confirms both in parallel -> exactly one 200 and one 409, one SUCCEEDED row. When the two
+  UPDATEs race, PostgreSQL makes the second wait for the first transaction (the unique index entry is "in doubt") and then raises the
+  violation. `databaseRejectsASecondSuccessfulPaymentForTheSameRecharge` proves a plain SQL insert is rejected too (no Java involved).
 - **Transaction**: payment status, business status, coupon release and outbox event commit together or not at all.
 
 #### POST /api/v1/payments/{paymentId}/refunds — customer
@@ -531,6 +537,7 @@ checks and the Docker image builds.
 | Refund idempotency | `sameIdempotencyKeyRefundIsAppliedOnceUnderConcurrency`, `refundIdempotencyKeyReusedWithADifferentAmountIsRejected` |
 | Payment callback idempotency | `duplicateCallbacksAreAppliedExactlyOnce` |
 | Recharge idempotency | `sameIdempotencyKeyRechargeCreatesOnePaymentUnderConcurrency` |
+| One successful payment per recharge (DB rule, 409) | `twoPaymentsOfOneRechargeConfirmedInParallelGiveExactlyOneSuccess`, `databaseRejectsASecondSuccessfulPaymentForTheSameRecharge` |
 | One seat, one customer | `onlyOneCustomerWinsTheSameSeat` |
 | Coupon limit under concurrency; rollback on a bad coupon | `couponUsageLimitHoldsUnderConcurrentRedemption`, `invalidCouponRollsBackTheWholeCheckout` |
 | One pending renewal | `concurrentRenewalsWithDistinctKeysCreateASinglePendingPayment` |
@@ -552,8 +559,11 @@ checks and the Docker image builds.
 - **Outbox ordering with several relays**: `SKIP LOCKED` prevents double sending, but two instances could publish one customer's
   events out of order. The consumer does not depend on order today.
 - **The outbox table is never cleaned up**; the partial index keeps the relay fast.
-- **`payment_record.recharge_id` is not unique**: the code creates one payment per recharge, but the database would accept a second
-  one (the synthetic dataset contains such duplicates on purpose, ticket CO-0015).
+- **One successful payment per recharge is enforced by V8, with one exception**: a database that already contains duplicate
+  successful payments cannot get the index, so V8 only logs a WARNING there and creates nothing. The synthetic training dataset
+  (`scripts/dataset/large_dataset.sql`) drops the index on purpose, because it simulates history from before the rule (ticket
+  CO-0015). Several FAILED/EXPIRED attempts per recharge are still allowed, and a REFUNDED payment does not count as a success.
+  Admin reconciliation hitting the index gets the generic 409 from `ApiExceptionHandler`.
 - **`version` columns** on other tables are incremented, but only support tickets use them for optimistic locking; everything else
   relies on row locks and status-guarded updates.
 - **Simulated providers**: payments, OTP delivery and notification delivery are fakes.

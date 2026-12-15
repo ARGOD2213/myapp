@@ -76,8 +76,12 @@ class ConnectOneApplicationTests {
                 "SELECT COUNT(*) FROM recharge_plan WHERE active = TRUE", Integer.class);
 
         assertThat(migratedTables).isEqualTo(16);
-        assertThat(successfulMigrations).isEqualTo(7);
+        assertThat(successfulMigrations).isEqualTo(8);
         assertThat(seededPlans).isEqualTo(3);
+        // V8 on an empty database: the one-successful-payment-per-recharge index must exist
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'uq_payment_one_success_per_recharge'", Integer.class))
+                .isEqualTo(1);
     }
 
     @Test

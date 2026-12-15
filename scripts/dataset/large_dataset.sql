@@ -232,6 +232,10 @@ WHERE status = 'FAILED' AND failure_reason IS NULL;
 
 -- ---------------------------------------------------------------- controlled investigation scenarios (payments / recharges)
 -- S1 duplicate payment attempts: some recharges received extra payment rows (one a second SUCCEEDED charge)
+--    Migration V8 added the unique index uq_payment_one_success_per_recharge, which rejects such rows. This dataset
+--    simulates history written BEFORE that rule existed, so the index is dropped here on purpose (ticket CO-0015).
+--    After the CO-0015 clean-up, recreate it with the CREATE UNIQUE INDEX statement in V8.
+DROP INDEX IF EXISTS uq_payment_one_success_per_recharge;
 INSERT INTO payment_record (customer_id, recharge_id, amount, currency, status, idempotency_key, provider_reference, attempt_count, created_at, updated_at)
 SELECT p.customer_id, p.recharge_id, p.amount, 'INR', 'SUCCEEDED', 'recharge-ds-dup-' || p.recharge_id,
        'SIM-' || upper(substr(md5('dup' || p.id), 1, 12)), 2, p.created_at + interval '40 seconds', p.created_at + interval '41 seconds'

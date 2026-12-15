@@ -176,6 +176,48 @@ class PostgresConcurrencyAndConstraintTests {
     }
 
     @Test
+    void twoPaymentsOfOneRechargeConfirmedInParallelGiveExactlyOneSuccess() throws Exception {
+        Customer c = customer();
+        var recharge = recharges.initiate(c.userId(), c.mobileId(), planId(), "rk-" + UUID.randomUUID(), null);
+        // A second payment attempt for the SAME recharge with a different key (how CO-0015's double charges looked).
+        long secondPaymentId = jdbc.queryForObject(
+                "INSERT INTO payment_record (customer_id, recharge_id, amount, status, idempotency_key) "
+                        + "VALUES (?, ?, 299.00, 'INITIATED', ?) RETURNING id",
+                Long.class, c.customerId(), recharge.id(), "second-attempt-" + UUID.randomUUID());
+
+        List<Callable<Object>> work = new ArrayList<>();
+        work.add(() -> payments.confirm(c.userId(), recharge.paymentId(), new ConfirmPaymentRequest("cb-" + UUID.randomUUID(), "SUCCEEDED")));
+        work.add(() -> payments.confirm(c.userId(), secondPaymentId, new ConfirmPaymentRequest("cb-" + UUID.randomUUID(), "SUCCEEDED")));
+        Outcome outcome = race(work);
+
+        // Exactly one confirmation wins; the other is rejected with 409 and rolled back completely.
+        assertThat(outcome.unexpected).isEmpty();
+        assertThat(outcome.ok.get()).isEqualTo(1);
+        assertThat(outcome.statuses).containsExactly(409);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM payment_record WHERE recharge_id = ? AND status = 'SUCCEEDED'",
+                Integer.class, recharge.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM payment_callback WHERE payment_id IN (?, ?)",
+                Integer.class, recharge.paymentId(), secondPaymentId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT status FROM recharge_transaction WHERE id = ?", String.class, recharge.id())).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void databaseRejectsASecondSuccessfulPaymentForTheSameRecharge() {
+        Customer c = customer();
+        long paymentId = succeededRechargePayment(c);
+        long rechargeId = jdbc.queryForObject("SELECT recharge_id FROM payment_record WHERE id = ?", Long.class, paymentId);
+
+        // Even a writer that bypasses PaymentService (a script, a future flow) cannot store a second success...
+        assertThatThrownBy(() -> jdbc.update(
+                "INSERT INTO payment_record (customer_id, recharge_id, amount, status, idempotency_key) VALUES (?, ?, 299.00, 'SUCCEEDED', ?)",
+                c.customerId(), rechargeId, "bypass-" + UUID.randomUUID()))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        // ...but more FAILED attempts for the same recharge are still allowed (the index is partial).
+        jdbc.update("INSERT INTO payment_record (customer_id, recharge_id, amount, status, idempotency_key) VALUES (?, ?, 299.00, 'FAILED', ?)",
+                c.customerId(), rechargeId, "failed-" + UUID.randomUUID());
+    }
+
+    @Test
     void sameIdempotencyKeyRechargeCreatesOnePaymentUnderConcurrency() throws Exception {
         Customer c = customer();
         String key = "rk-" + UUID.randomUUID();

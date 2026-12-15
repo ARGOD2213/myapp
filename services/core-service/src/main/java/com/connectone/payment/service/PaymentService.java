@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -108,10 +109,7 @@ public class PaymentService {
                 "INSERT INTO payment_callback (callback_id, payment_id, outcome) VALUES (?, ?, ?)",
                 request.callbackId(), paymentId, result.outcome());
         String paymentStatus = "SUCCEEDED".equals(result.outcome()) ? "SUCCEEDED" : "FAILED";
-        jdbcTemplate.update(
-                "UPDATE payment_record SET status = ?, provider_reference = ?, updated_at = CURRENT_TIMESTAMP "
-                        + "WHERE id = ? AND status = 'INITIATED'",
-                paymentStatus, result.reference(), paymentId);
+        updatePaymentStatus(paymentId, paymentStatus, result.reference());
         updateLinkedBusinessStatus(payment, result.outcome());
         if (!succeeded(result.outcome())) {
             coupons.release(paymentId);
@@ -119,6 +117,24 @@ public class PaymentService {
         metrics.count("payment.confirmed", "outcome", result.outcome());
         notifyPaymentOutcome(payment, paymentId, succeeded(result.outcome()));
         return getPayment(paymentId);
+    }
+
+    /**
+     * Moves an INITIATED payment to SUCCEEDED or FAILED.
+     * The partial unique index uq_payment_one_success_per_recharge (V8) allows only one SUCCEEDED payment per recharge.
+     * If a second payment of the same recharge tries to become SUCCEEDED, PostgreSQL rejects the UPDATE (when two
+     * confirmations race, the second one waits for the first to commit and then fails). We turn that into a clear 409;
+     * throwing rolls back this whole confirmation, so the callback row and the outbox event are not kept either.
+     */
+    private void updatePaymentStatus(long paymentId, String paymentStatus, String providerReference) {
+        try {
+            jdbcTemplate.update(
+                    "UPDATE payment_record SET status = ?, provider_reference = ?, updated_at = CURRENT_TIMESTAMP "
+                            + "WHERE id = ? AND status = 'INITIATED'",
+                    paymentStatus, providerReference, paymentId);
+        } catch (DuplicateKeyException exception) {
+            throw new ApiException(HttpStatus.CONFLICT, "This recharge already has a successful payment");
+        }
     }
 
     /**

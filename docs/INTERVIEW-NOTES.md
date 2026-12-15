@@ -73,6 +73,20 @@ Same pattern: `refund_record.idempotency_key` is UNIQUE; `PaymentService.refund(
 amount and rejects the same key with another amount (409). Tests: `sameIdempotencyKeyRefundIsAppliedOnceUnderConcurrency`,
 `refundIdempotencyKeyReusedWithADifferentAmountIsRejected`.
 
+**Q: Can one recharge be charged twice?**
+Not successfully. The service already guards it (the payment row is locked, the recharge moves with `WHERE status = 'PENDING'`), and
+since V8 the database guards it too: the partial unique index `uq_payment_one_success_per_recharge` on `payment_record(recharge_id)
+WHERE status = 'SUCCEEDED'` allows only one SUCCEEDED row per recharge. Partial, because failed or expired attempts must still be
+allowed. If two payments of one recharge are confirmed at the same moment, PostgreSQL makes the second UPDATE wait for the first
+transaction, then raises a unique violation; `PaymentService.updatePaymentStatus()` turns it into 409 and the whole confirmation
+rolls back. Tests: `twoPaymentsOfOneRechargeConfirmedInParallelGiveExactlyOneSuccess`,
+`databaseRejectsASecondSuccessfulPaymentForTheSameRecharge`.
+
+**Q: Why does V8 not fail when duplicates already exist?**
+Failing would stop the application from starting on such a database. V8 checks first; with duplicates it logs a WARNING and creates
+nothing, so the clean-up (CO-0015) has to happen before the index is created by hand. The training dataset drops the index on
+purpose because it simulates data from before the rule.
+
 **Q: Payment provider callbacks arrive twice. What then?**
 `payment_callback.callback_id` is the primary key. `PaymentService.confirm()` locks the payment, checks the callback id first and
 returns the current state for a repeat. Test: `duplicateCallbacksAreAppliedExactlyOnce` (8 parallel identical callbacks).
@@ -158,6 +172,6 @@ for the real consumer, the dedup, the foreign-event filter and the dead-letter t
 
 - No rate limiting; notification-service ignores token revocation.
 - Outbox order can break with several relays; published outbox rows are never deleted.
-- `payment_record.recharge_id` is not unique in the database.
+- The one-success-per-recharge index is skipped on databases that already hold duplicates (and the training dataset drops it).
 - Only support tickets use the `version` column for optimistic locking.
 - The training backlog in `docs/tickets` contains deliberate bugs (see README section 10).

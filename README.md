@@ -442,6 +442,19 @@ Kafka side, `NotificationEventListener.on()` -> `NotificationStore.accept()`:
 - **Offsets** are committed only after the listener has processed the record, so a crash re-delivers it and step 3 absorbs the duplicate.
 - Tests: `KafkaRoundTripTests.storesEventsDeduplicatesRedeliveriesIgnoresForeignTypesAndParksPoisonMessages`,
   `NotificationServiceTests.redeliveringTheSameEventCreatesOneNotification`, `concurrentDuplicateDeliveriesStillCreateOneRow`.
+- **Security**: `JwtVerifier` checks signature, algorithm and expiry only. It does **not** check token revocation (deferred, see
+  "Why notification-service does not check revocation" below).
+
+#### Why notification-service does not check revocation (deferred on purpose)
+The revocation store that exists is the `access_token_revocation` table **inside core-service's own database** (`connectone_dev`),
+read by `JwtTokenService.validateAccessToken()`. notification-service cannot reach it without breaking a rule of the design:
+- reading core's table directly = two services sharing one database (notification-service has its own `connectone_notifications`);
+- calling core-service on every request (introspection) = a new endpoint plus a synchronous dependency: if core-service is slow
+  or down, notifications stop too;
+- a shared Redis deny-list = a new store and a new dependency in notification-service (it has no Redis client today).
+So the gap is accepted and bounded: a logged-out access token keeps working **only on the notification endpoints above** and only
+until it expires (**at most 15 minutes**, the access-token lifetime). Disabling an account has the same window there. The planned
+fix is training ticket CO-0070 (asymmetric signing with a JWKS endpoint plus an explicit revocation strategy).
 
 ## 6. Kafka topics and event flow
 
@@ -603,8 +616,10 @@ checks and the Docker image builds.
 
 - **Rate limiting is basic**: fixed window (edge bursts up to 2x), only in core-service (notification-service endpoints are not
   limited), not per route, off by default outside docker-compose, and per-IP buckets trust `X-Forwarded-For`.
-- **notification-service does not check token revocation**: a logged-out access token still works there until it expires
-  (at most 15 minutes); core-service rejects it immediately (training ticket CO-0070).
+- **notification-service does not check token revocation (deferred)**: the only revocation store is a table in core-service's own
+  database, so checking it would mean a shared database, a synchronous call per request or a new Redis dependency (section 5.12).
+  A logged-out access token still works on notification endpoints until it expires (at most 15 minutes); core-service rejects it
+  immediately. Planned fix: training ticket CO-0070.
 - **Outbox ordering** is per aggregate only, and only by commit-visible id: two transactions of one customer that commit in the
   opposite order of their ids can be published in commit order. While one relay holds an older event of a customer, the other relays
   skip that customer, so a slow relay delays that customer's later events (by design).

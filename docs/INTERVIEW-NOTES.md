@@ -155,6 +155,13 @@ Access tokens live 15 minutes. Logout records them in `access_token_revocation`,
 on every core-service request. Refresh tokens are stored hashed and rotated on each use; reuse of an old refresh token revokes every
 session of that user. Known gap: notification-service only checks the signature.
 
+**Q: Why not make notification-service check revocation too?**
+The revocation list lives in core-service's own database. The options were: read core's table (two services sharing a database),
+call core-service on every request (a new synchronous dependency: core down = notifications down), or add a Redis deny-list (a new
+store and dependency). None was worth it for the risk, which is bounded: a revoked token works only on the notification endpoints
+and for at most 15 minutes. The real fix is CO-0070: asymmetric signing (JWKS) plus an explicit revocation strategy such as very
+short access tokens or a deny-list pushed to every service.
+
 **Q: Brute force?**
 Login: 5 failures lock the account for 15 minutes, counted under a row lock. OTP: 5 attempts per challenge. On top of that, when
 rate limiting is on, `/api/v1/auth/**` allows 20 requests per minute per client IP (429 + `Retry-After` after that).

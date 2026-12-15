@@ -23,7 +23,7 @@ Honest list of what is simulated, missing, or deliberately imperfect. Nothing he
 ## Microservices (current state)
 - **Kafka** (KRaft, single broker, replication factor 1) is used only for domain events from core to notification-service; no TLS/auth, no schema registry (the contract is `docs/events/*.json` + contract tests).
 - **Gateway** has no rate limiting (it is done in core-service, see README 7.1), circuit breaker or authentication of its own (tickets CO-0066, CO-0067); it runs on Boot 4.0.9 because Spring Cloud for Boot 4.1 is only a release candidate.
-- **notification-service** verifies JWT signature and expiry only; a token revoked at logout stays valid there until expiry (<= 15 min) (CO-0070).
+- **notification-service** verifies JWT signature and expiry only; a token revoked at logout stays valid there until expiry (<= 15 min) (CO-0070). Deferred on purpose: the only revocation store is a table in core-service's own database, and reaching it would need a shared database, a per-request call to core-service or a new Redis dependency (README section 5.12).
 - **Outbox relay** publishes one record at a time inside a DB transaction; the failure mode is documented and measured (CO-0072).
 - **AWS Terraform and the CD workflow describe the pre-extraction topology** (core only). CD is disabled until `ENABLE_CD=true` (CO-0074). Compose, `deploy-local.ps1` and CI cover all services.
 - A Redis cache test failed once inside a full multi-module run and passed on re-run (CO-0071); not reproduced in 3 later full runs.

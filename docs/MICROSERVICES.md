@@ -48,7 +48,7 @@ Why it works: the event row was committed in the *same transaction* as the payme
 What can still go wrong: the relay sends, Kafka acknowledges, the process dies before marking the row published → **duplicate** → absorbed by the idempotent consumer.
 
 ## Trade-offs made on purpose (and what to say in an interview)
-- **Shared HS256 secret.** notification-service verifies signature+expiry only; a token revoked at logout still works there until it expires (≤15 min), whereas core also checks its revocation table. Production: asymmetric keys (RS256/JWKS) and short-lived tokens, or token introspection → ticket CO-0070.
+- **Shared HS256 secret.** notification-service verifies signature+expiry only; a token revoked at logout still works there until it expires (≤15 min), whereas core also checks its revocation table. Production: asymmetric keys (RS256/JWKS) and short-lived tokens, or token introspection → ticket CO-0070. Not done now because the revocation table is in core's own database: reading it would break database-per-service, and introspection would make every notification call depend on core-service being up.
 - **Relay holds a DB transaction while waiting for Kafka (≤5 s per record).** Fine at this volume; at scale use batching, `SKIP LOCKED` worker pools or CDC (Debezium) → ticket CO-0072.
 - **Static routing instead of Eureka.** Simplicity; the platform provides DNS.
 - **One PostgreSQL instance, two databases, one role locally.** Isolation by database, not by instance or credentials; production uses separate instances/roles (Terraform: one RDS per service).

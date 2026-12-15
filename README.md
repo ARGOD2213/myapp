@@ -1,52 +1,578 @@
-# ConnectOne
+# ConnectOne — knowledge-transfer guide
 
-A simulated telecom and digital-services platform (recharge, payments/refunds, streaming subscriptions, bookings, support,
-notifications, admin) built as a **realistic engineering training product**: services behind an API gateway (strangler-fig migration from a
-monolith, Kafka + outbox between services), a large synthetic dataset, a React frontend, PostgreSQL integration tests, Docker/Compose
-environments, CI/CD and AWS infrastructure code, and a 75-ticket backlog.
+## 1. What the project does
 
-```
-Browser -> api-gateway :18080 -+-> core-service :18081 ------> PostgreSQL (connectone_dev) --outbox--> Kafka --+
-                               +-> notification-service :18082 <-- consumes events <-----------------------+
-                                        |
-                                        +-> PostgreSQL (connectone_notifications)        (Redis: optional cache)
-```
-| Part | Tech |
+ConnectOne is a simulated telecom and digital-services platform. Customers register, recharge mobile numbers, pay and get
+refunds, buy streaming subscriptions, book seats and raise support tickets. Admins and support agents manage plans, coupons,
+payments and tickets. It is a small microservice system: an **API gateway**, a **core-service** that owns the business data, and
+a **notification-service** that receives events from core-service through **Kafka** using a **transactional outbox**.
+All data is synthetic and the payment provider is simulated. It is also a training product: `docs/tickets` holds a backlog of
+deliberately left bugs (see section 10).
+
+| Part | Technology |
 |---|---|
-| Services | `services/core-service` (Boot 4.1), `services/notification-service` (Boot 4.1), `services/api-gateway` (Spring Cloud Gateway, Boot 4.0) — see [docs/MICROSERVICES.md](docs/MICROSERVICES.md) |
-| Backend stack | Java 25, Spring MVC/Security (JWT), JdbcTemplate, Flyway, HikariCP, Actuator + Micrometer/Prometheus |
-| Messaging / data | Kafka (KRaft) with transactional outbox, PostgreSQL 17 database-per-service, optional Redis cache |
-| Frontend | React 18, TypeScript, Vite (`frontend/`) |
-| Tests | JUnit 5 on **real PostgreSQL** and **embedded Kafka**, vitest, Playwright-core browser journeys, load and event-pipeline smoke tests |
-| Delivery | multi-stage Dockerfile, Docker Compose (staging-like + observability profile), GitHub Actions CI/CD, Terraform for AWS |
+| Language / framework | Java 25 (CI), Spring Boot 4.1 (core, notification), Spring Boot 4.0 + Spring Cloud Gateway (gateway) |
+| Web / security | Spring MVC, Spring Security, own HS256 JWT (`JwtTokenService`), BCrypt (cost 12) passwords |
+| Database | PostgreSQL 17, one database per service, schema by Flyway, SQL through `JdbcTemplate` (JPA only for `RechargePlan`) |
+| Messaging | Kafka (KRaft); transactional outbox in core-service; idempotent consumer, retries and dead-letter topic in notification-service |
+| Cache | Optional Redis cache for the recharge-plan catalogue (fail-open, 5 minute TTL) |
+| Tests | JUnit 5, AssertJ, Mockito, MockMvc, **Testcontainers** (PostgreSQL 17, Redis 7), embedded Kafka, vitest for the frontend |
+| Frontend | React 18 + TypeScript + Vite (`frontend/`) |
+| Delivery | Multi-stage Dockerfile, Docker Compose, GitHub Actions CI, Terraform for AWS (`infra/`) |
 
-## Quick start (Windows) — details in [docs/LOCAL_ENVIRONMENTS.md](docs/LOCAL_ENVIRONMENTS.md) and [docs/LOCAL_SETUP.md](docs/LOCAL_SETUP.md)
-```powershell
-docker start connectone-postgres                            # first-time creation: LOCAL_SETUP section 1
-.\scripts\start-all.ps1                                      # starts Kafka+Redis containers, then gateway + core + notification (JVMs on the host)
-.\scripts\seed-dataset.ps1 -Reset                           # optional: 10,000 customers (stop the services first; needs CONNECTONE_SEED_PASSWORD)
-cd frontend; npm install; npm run dev                       # http://localhost:5173
-.\scripts	est.ps1                                          # all backend tests (PostgreSQL + embedded Kafka)
-node scripts\smoke-events.mjs                               # proves recharge -> Kafka -> notification end to end
-docker compose up -d --build                                # staging-like deployment in containers: http://localhost:8081
+## 2. Architecture
+
+```mermaid
+flowchart LR
+    B[Browser / React app] -->|/api/**| G[api-gateway :18080<br/>routing + X-Correlation-Id]
+    G -->|/api/v1/notifications/**<br/>/api/v1/admin/notification-deliveries<br/>/api/v1/admin/notifications/**| N[notification-service :18082]
+    G -->|every other /api/**| C[core-service :18081]
+    C -->|business rows + outbox_event<br/>in one transaction| PC[(PostgreSQL<br/>connectone_dev)]
+    C -.->|optional cache| R[(Redis)]
+    PC -->|OutboxRelay polls<br/>unpublished rows| K{{Kafka<br/>connectone.events.v1}}
+    K -->|NotificationEventListener| N
+    K -.->|after 3 failed retries| DLT{{connectone.events.v1.DLT}}
+    N --> PN[(PostgreSQL<br/>connectone_notifications)]
 ```
-Secrets come from Windows user environment variables (`.env.example` lists names only). Nothing secret is stored in the repo.
 
-## Documentation (read in this order)
-[SYSTEM_OVERVIEW](docs/SYSTEM_OVERVIEW.md) → [ARCHITECTURE](docs/ARCHITECTURE.md) → [BUSINESS_WORKFLOWS](docs/BUSINESS_WORKFLOWS.md) →
-[DATABASE_DESIGN](docs/DATABASE_DESIGN.md) → [API_REFERENCE](docs/API_REFERENCE.md) → [ENGINEERING_ONBOARDING](docs/ENGINEERING_ONBOARDING.md).
-Also: [TAKEOVER_AUDIT](docs/TAKEOVER_AUDIT.md), [TESTING_GUIDE](docs/TESTING_GUIDE.md), [DEBUGGING_PLAYBOOK](docs/DEBUGGING_PLAYBOOK.md),
-[DEPLOYMENT_AND_OPERATIONS](docs/DEPLOYMENT_AND_OPERATIONS.md), [KNOWN_LIMITATIONS](docs/KNOWN_LIMITATIONS.md),
-[ENGINEERING_EXERCISES](docs/ENGINEERING_EXERCISES.md), [backlog](docs/tickets/JIRA_BACKLOG.md),
-[MICROSERVICES](docs/MICROSERVICES.md), [LOCAL_ENVIRONMENTS](docs/LOCAL_ENVIRONMENTS.md), [TEST_PLAN](docs/TEST_PLAN.md),
-[GIT_WORKFLOW](docs/GIT_WORKFLOW.md), [DEVOPS_AWS](docs/DEVOPS_AWS.md), [INTERVIEW_PREP_ROADMAP](docs/INTERVIEW_PREP_ROADMAP.md), [CONTRIBUTING](CONTRIBUTING.md).
-`docs/_ANSWER_KEY.md` contains root causes — open it only after attempting the tickets.
+**api-gateway** (`services/api-gateway`). The single entry point. `application.yml` has two routes: the notification URLs go to
+notification-service and everything else under `/api/**` goes to core-service. `CorrelationIdFilter` gives every request an
+`X-Correlation-Id` (it keeps a safe one sent by the client, otherwise it makes a new one), so one user action can be followed
+through every log. The gateway does not authenticate; each service checks the JWT itself.
 
-## How to work on it
-Tickets are GitHub Issues (`CO-XXXX`, created from `docs/tickets/` by `scripts/create-github-issues.ps1`). Branch per ticket, failing test first, pull request, green CI,
-squash-merge - see [CONTRIBUTING](CONTRIBUTING.md) and [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md). `main` deploys to staging automatically and to production after
-manual approval on AWS (ECS Fargate, RDS PostgreSQL, ElastiCache, S3 + CloudFront; Terraform in `infra/terraform`): [docs/DEVOPS_AWS.md](docs/DEVOPS_AWS.md).
-`docker compose up --build` runs the full stack locally.
+**core-service** (`services/core-service`). Owns customers, identity, mobile numbers, recharges, payments, refunds,
+subscriptions, bookings, streaming, support tickets, coupons and the admin back office. Each feature package follows
+`controller -> service -> database`. When the customer should be told about something, the service calls
+`NotificationService.enqueue(...)`, which writes a row into `outbox_event` **inside the same transaction** as the business change.
+
+**OutboxRelay** (inside core-service). A scheduled job (every 500 ms) that reads unpublished outbox rows with
+`FOR UPDATE SKIP LOCKED`, sends each to Kafka with the customer id as key, waits for the acknowledgement, and marks the row
+published. Delivery is at-least-once.
+
+**notification-service** (`services/notification-service`). Consumes `notification.requested` events and stores them in its own
+database. The unique index on `(customer_id, idempotency_key)` makes repeated deliveries harmless. It also serves the
+"my notifications" screen and the admin delivery screens.
+
+**PostgreSQL**. Database per service: the two services never read each other's tables.
+
+**Redis** (optional). Caches `GET /api/v1/recharge-plans`. If Redis is down, the API keeps answering from PostgreSQL.
+
+## 3. Project structure
+
+```
+services/
+  api-gateway/                          Spring Cloud Gateway; routes in src/main/resources/application.yml
+    gateway/CorrelationIdFilter         adds or forwards X-Correlation-Id, access log
+  core-service/src/main/java/com/connectone/
+    identity/      AuthController -> AuthService (+ OtpProvider/SimulatedOtpProvider, TokenService)
+    customer/      CustomerController -> CustomerService -> CustomerRepository
+                   SelfServiceController -> CustomerSelfService
+    telecom/       RechargeController -> RechargeService (+ RechargeRepository)
+                   RechargePlanController -> RechargePlanService -> RechargePlanRepository (JPA)
+    payment/       PaymentController -> PaymentService (+ PaymentProvider/SimulatedPaymentProvider), PaymentExpiryJob
+    subscription/  SubscriptionController -> SubscriptionService, SubscriptionExpiryJob
+    booking/       BookingController -> BookingService
+    streaming/     StreamingController -> StreamingService
+    support/       SupportController -> SupportService
+    admin/         AdminController -> AdminService, AdminOperationsController -> AdminOperationsService,
+                   CouponController -> AdminService.redeem, CheckoutCouponService (coupon pricing at checkout)
+    notification/  NotificationService (writes notification events to the outbox)
+    common/
+      config/      SecurityConfiguration, JwtAuthenticationFilter, JwtTokenService, ConnectOnePrincipal, DevelopmentSeedRunner
+      outbox/      OutboxService (write), OutboxRelay (publish), KafkaTopicsConfiguration
+      exception/   ApiException, ApiExceptionHandler (one JSON error format)
+      cache/       CacheConfiguration (fail-open Redis), PlanCatalogueCache (evict after commit)
+      audit/       AuditService           web/  CorrelationIdFilter, SystemStatusController
+      database/    GeneratedKeySupport, JdbcRowSupport      metrics/  BusinessMetrics
+  core-service/src/main/resources/db/migration/   V1..V7 Flyway scripts (V7 adds outbox_event)
+  notification-service/src/main/java/com/connectone/notification/
+    messaging/     NotificationEventListener (Kafka consumer), KafkaConsumerConfiguration (retries + DLT)
+    service/       NotificationStore (all SQL), NotificationRequested (event contract)
+    web/           NotificationController, ApiExceptionHandler, CorrelationIdFilter
+    security/      JwtVerifier, SecurityConfiguration
+frontend/src/      React app: customer/, admin/, api.ts, App.tsx
+infra/             Terraform, nginx and observability config
+docs/              deeper docs, events/ (event JSON schema), tickets/ (training backlog), INTERVIEW-NOTES.md
+scripts/           dev-infra.ps1, start-all.ps1, test.ps1, smoke-events.mjs, seed-dataset.ps1, ...
+```
+
+## 4. Database
+
+### core-service (`connectone_dev`)
+
+| Table | Important columns | Indexes / constraints and WHY |
+|---|---|---|
+| `app_user` | email, password_hash, account_status, failed_login_attempts, locked_until | `email UNIQUE` stops duplicate accounts. The lockout columns are used by `AuthService.login`. |
+| `app_role`, `app_permission`, `user_role`, `role_permission` | role_code, permission_code | Role-based access. The JWT carries roles and permissions. |
+| `customer_profile` | user_id, phone_number, account_status | `user_id UNIQUE` (one profile per login), `phone_number UNIQUE`. |
+| `mobile_number` | customer_id, phone_number, status, is_primary | `phone_number UNIQUE`. Partial unique index `uq_mobile_primary_per_customer` (`WHERE is_primary`) allows at most one primary number per customer. The row is locked by recharge and by disconnect. |
+| `recharge_plan`, `subscription_plan` | plan_code, price, validity / billing days | `plan_code UNIQUE`, `price > 0` CHECK. |
+| `recharge_transaction` | customer_id, mobile_number_id, plan_id, amount, status, idempotency_key | **`idempotency_key UNIQUE`**: a retried recharge can never create a second row. |
+| `payment_record` | customer_id, recharge_id / booking_id / subscription_id, amount, status, idempotency_key, reconciliation_state | **`idempotency_key UNIQUE`**; a CHECK that exactly one business record is linked; `provider_reference UNIQUE`. Locked `FOR UPDATE` by confirm, refund and reconcile. |
+| `payment_callback` | callback_id (primary key), payment_id, outcome | **Primary key on `callback_id`**: a provider callback is applied once, however often it arrives. |
+| `refund_record` | payment_id, amount, status, idempotency_key | **`idempotency_key UNIQUE`**: a double-clicked refund creates one refund. |
+| `customer_subscription`, `subscription_event` | status, starts_at, expires_at, version | CHECK `expires_at > starts_at`; index `idx_subscription_expiry (status, expires_at)` for the expiry job. |
+| `booking_catalog_item`, `booking_record`, `booking_seat_claim` | seat_or_slot, idempotency_key | **`booking_seat_claim` primary key `(catalog_item_id, seat_or_slot)`**: two customers can never hold the same seat. `uq_booking_idempotency (customer_id, idempotency_key)` on bookings. |
+| `offer`, `coupon`, `coupon_redemption` | usage_limit, usage_count | CHECK `usage_count <= usage_limit` (the database itself refuses over-use); **`UNIQUE (coupon_id, customer_id)`**: one use per customer. |
+| `support_ticket`, `ticket_comment`, `ticket_history` | status, assigned_user_id, **version** | `version` is used for optimistic locking on assignment and status change. |
+| `streaming_category`, `streaming_content`, `streaming_watch_history` (+ entitlement table) | | Entitlements link subscription plans to content categories. |
+| `refresh_token`, `access_token_revocation`, `otp_challenge` | token_hash, revoked_at, expires_at | Refresh tokens are stored only as SHA-256 hashes (`token_hash UNIQUE`). |
+| `outbox_event` | aggregate_id, event_type, payload (jsonb), correlation_id, published_at | Partial index `idx_outbox_unpublished (id) WHERE published_at IS NULL` keeps the relay's "what is left to send" query fast however big the table grows. |
+| `audit_event`, `customer_activity` | actor, action, entity | Audit trail for admin actions and customer actions. |
+| `notification_record` | | **Legacy** since V7 (now owned by notification-service); no longer written. |
+
+### notification-service (`connectone_notifications`)
+
+| Table | Important columns | Indexes / constraints and WHY |
+|---|---|---|
+| `notification_record` | customer_id, user_id, event_type, status, attempt_count, idempotency_key, next_attempt_at | **`uq_notification_idempotency (customer_id, idempotency_key)`** is the idempotent consumer: a re-delivered Kafka event is a no-op. Further indexes for the retry job and for "my notifications". |
+
+## 5. API walkthrough
+
+Every URL is what the browser calls on the gateway (`http://localhost:18080`). Errors always have one JSON shape,
+`{timestamp, status, error, category, message, correlationId}`, built by `ApiExceptionHandler` and, for 401/403, by
+`SecurityConfiguration.writeError` (which also adds `path`).
+
+Who can call it: *public* = no token; *any user* = valid JWT; *customer* = valid JWT and a customer profile (the service answers
+404 when there is none); *agent* = role SUPPORT_AGENT or ADMIN plus the named permission; *admin* = role ADMIN plus the named
+permissions.
+
+### 5.1 Identity (`AuthController` -> `AuthService`)
+
+#### POST /api/v1/auth/register — public
+Request `{"email":"ravi@example.com","password":"Str0ngPassword","firstName":"Ravi","lastName":"K","phoneNumber":"+919900000001"}`
+-> 201 `{"challengeId":"...","message":"...","developmentOtp":"123456"}` (`developmentOtp` is filled only because
+`connectone.otp.expose-code` is true in this simulated setup).
+Flow: `AuthController.register()` -> `AuthService.register()` -> `app_user`, `customer_profile`, `user_role`, `otp_challenge`.
+1. Bean Validation checks the email, password length 12-72 and the mix of upper case, lower case and digit.
+2. 409 if the email or phone number already exists.
+3. Creates the user as PENDING with a BCrypt hash, the customer profile, the CUSTOMER role and an OTP challenge (5 minutes).
+- **Duplicates**: `app_user.email UNIQUE` and `customer_profile.phone_number UNIQUE`. If two registrations race, the second hits
+  the constraint and `ApiExceptionHandler` turns it into 409.
+- **Transaction**: one `@Transactional` method, so a failure rolls back all four inserts.
+
+#### POST /api/v1/auth/verify-otp — public
+Request `{"challengeId":"...","code":"123456"}` -> 200 `{accessToken, refreshToken, expiresInSeconds: 900, roles}`.
+Flow: `AuthController.verifyOtp()` -> `AuthService.verifyOtp()` -> `otp_challenge` (`FOR UPDATE`), `app_user`, `refresh_token`.
+- **Concurrency**: the challenge row is locked, so parallel guesses cannot get past the 5-attempt limit.
+
+#### POST /api/v1/auth/login — public
+Request `{"email":"...","password":"..."}` -> 200 tokens, or 401.
+Flow: `AuthController.login()` -> `AuthService.login()` -> `app_user` (`FOR UPDATE`), `user_role`, `refresh_token`.
+1. Locks the user row, so parallel wrong passwords cannot lose counter updates.
+2. Wrong password -> `failed_login_attempts + 1`; at 5 the account is locked for 15 minutes.
+3. Success -> counter reset, 15-minute access token and 30-day refresh token (stored as a hash).
+- **Security**: the same 401 message for unknown email, wrong password and locked account, so emails cannot be enumerated.
+
+#### POST /api/v1/auth/refresh — public (needs a refresh token)
+Flow: `AuthController.refresh()` -> `AuthService.refresh()` -> `refresh_token` (`FOR UPDATE`).
+- **Rotation and reuse detection**: each refresh revokes the old token and issues a new one. Presenting an already revoked token
+  means it was stolen or replayed, so `revokeUserSessions` revokes **all** of the user's sessions and the call gets 401.
+
+#### POST /api/v1/auth/logout — public (needs a refresh token) -> 204
+Flow: `AuthController.logout()` -> `AuthService.logout()` -> revokes the refresh token and records the access tokens in
+`access_token_revocation`. `JwtTokenService.validateAccessToken` checks that table on every core-service request, so a logged-out
+token stops working at once in core-service (notification-service checks only the signature; see section 10).
+
+Tests: `ConnectOneApplicationTests.enforcesAuthenticationRolesAndRefreshTokenRevocation`,
+`enforcesOtpAttemptLimitAndTemporaryAccountLockout`, `logoutRevokesAccessAndRefreshTokenReuseRevokesRotatedAccess`,
+`rejectsInvalidRegistrationInput`, `rejectsMissingExpiredTamperedTokensAndWrongRoles`.
+
+### 5.2 Customer and self-service
+
+| Endpoint | Who | Flow |
+|---|---|---|
+| GET /api/v1/customers/me | customer | `CustomerController.getMyProfile()` -> `CustomerService.getMyProfile()` -> `CustomerRepository` -> `customer_profile` |
+| GET /api/v1/customers/me/activity | customer | `CustomerController.getMyActivity()` -> `CustomerService.getMyActivity()` -> `customer_activity` |
+| GET /api/v1/customers | agent/admin + CUSTOMER_READ | `CustomerController.searchCustomers()` -> `CustomerService.search()` -> `customer_profile` (paged) |
+| PUT /api/v1/customers/me | customer | `SelfServiceController.updateProfile()` -> `CustomerSelfService.updateProfile()` -> `customer_profile` |
+| PUT /api/v1/mobile-numbers/{id}/primary | customer | `SelfServiceController.makePrimary()` -> `CustomerSelfService.makePrimary()` -> `mobile_number` |
+| DELETE /api/v1/mobile-numbers/{id} | customer | `SelfServiceController.disconnect()` -> `CustomerSelfService.disconnect()` -> `mobile_number`, `recharge_transaction` |
+| GET /api/v1/refunds/me | customer | `SelfServiceController.myRefunds()` -> `CustomerSelfService.myRefunds()` -> `refund_record` joined with `payment_record` |
+| POST /api/v1/coupons/validate | customer | `SelfServiceController.validateCoupon()` -> `CheckoutCouponService.quote()` (price preview, no writes) |
+
+- **makePrimary**: locks all of the customer's `mobile_number` rows first, then clears and sets the flag. The partial unique index
+  `uq_mobile_primary_per_customer` is the last guard.
+- **disconnect**: selects the number with `WHERE id = ? AND customer_id = ? FOR UPDATE`, so another customer's number is 404 and
+  nothing about its recharges leaks. Then it refuses with 409 if a recharge is PENDING or PROCESSING. `RechargeService.initiate`
+  locks the same row, so a recharge cannot start between the check and the update.
+  Test: `PostgresConcurrencyAndConstraintTests.numbersCanOnlyBeDisconnectedByTheirOwnerAndNotDuringARecharge`.
+
+### 5.3 Recharge plans and recharges
+
+#### GET /api/v1/recharge-plans?query=&maxPrice=&maxValidityDays=&minDataAllowanceMb= — public
+Flow: `RechargePlanController.getAvailablePlans()` -> `RechargePlanService.searchAvailable()` (`@Cacheable`) ->
+`RechargePlanRepository.searchAvailable()` (JPQL) -> `recharge_plan`.
+- **Caching**: with `spring.cache.type=redis` (env `CONNECTONE_CACHE_TYPE`) results are cached for 5 minutes, keyed by all four
+  filters. Admin plan changes call `PlanCatalogueCache.evictRechargePlansAfterCommit()`, which evicts **after commit**; evicting
+  earlier would let a concurrent reader put the old rows back.
+- **Failure**: Redis down -> the `CacheConfiguration` error handler logs it and the request is served from PostgreSQL.
+  Tests: `RedisCacheTests` (a real Redis container, and a dead port).
+
+#### GET /api/v1/mobile-numbers and POST /api/v1/mobile-numbers — customer
+Request `{"phoneNumber":"+919900000002"}` -> 201.
+Flow: `RechargeController.listMobileNumbers()/addMobileNumber()` -> `RechargeService.listMobileNumbers()/addMobileNumber()` ->
+`mobile_number`, `customer_activity`. A duplicate phone number hits `mobile_number.phone_number UNIQUE` -> 409.
+
+#### POST /api/v1/recharges — customer
+Request `{"mobileNumberId":12,"planId":2,"idempotencyKey":"rk-6f1c2a9e","couponCode":null}` -> 201
+`{"id":..,"paymentId":..,"mobileNumberId":12,"planCode":"...","amount":299.00,"status":"PENDING",...}`.
+Flow: `RechargeController.initiate()` -> `RechargeService.initiate()` -> `CheckoutCouponService.applyToPayment()` ->
+`mobile_number`, `recharge_plan`, `recharge_transaction`, `payment_record`, `coupon`, `coupon_redemption`, `customer_activity`.
+1. The customer profile must be ACTIVE (else 403).
+2. Locks the mobile number row `FOR UPDATE`, checks it belongs to the caller (else 404) and is ACTIVE (else 409).
+3. Loads the active plan (else 404).
+4. **Idempotency check**: same key and same request -> returns the first recharge without new rows; same key but another number
+   or plan -> 409.
+5. Inserts the recharge (PENDING) and the payment (INITIATED, key `recharge-` + SHA-256 of the client key), applies the coupon,
+   writes customer activity.
+- **Duplicate requests**: retries for the same number wait on the row lock and then find the committed recharge; the UNIQUE on
+  `recharge_transaction.idempotency_key` covers the remaining cases. Test: `sameIdempotencyKeyRechargeCreatesOnePaymentUnderConcurrency`
+  (6 parallel calls -> all succeed, one recharge, one payment).
+- **Transaction**: one `@Transactional`; an invalid coupon throws and rolls back the recharge and payment too
+  (`invalidCouponRollsBackTheWholeCheckout`). `CheckoutCouponService.applyToPayment` uses `Propagation.MANDATORY`, so it can only
+  run inside the caller's transaction.
+- **Coupon concurrency**: the coupon row is locked `FOR UPDATE`, the limit is checked and `usage_count` incremented; the CHECK
+  `usage_count <= usage_limit` backs it up. Test: `couponUsageLimitHoldsUnderConcurrentRedemption`.
+
+#### GET /api/v1/recharges/me?page=&size= — customer
+Flow: `RechargeController.history()` -> `RechargeService.history()` -> `recharge_transaction` joined with plan and payment.
+
+### 5.4 Payments and refunds (`PaymentController` -> `PaymentService`)
+
+#### POST /api/v1/payments/{paymentId}/confirm — customer
+The simulated provider callback. Request `{"callbackId":"cb-2f9a71d0","outcome":"SUCCEEDED"}` -> 200 payment.
+Flow: `PaymentController.confirm()` -> `PaymentService.confirm()` -> `SimulatedPaymentProvider` -> `payment_record`
+(`FOR UPDATE`), `payment_callback`, then `updateLinkedBusinessStatus()` -> `updateRecharge()` / `updateSubscription()` /
+`updateBooking()`, `CheckoutCouponService.release()` on failure, `notifyPaymentOutcome()` -> `outbox_event`.
+1. Locks the payment row; another customer's payment is 404, so ids cannot be probed.
+2. **Callback idempotency**: a known `callbackId` returns the current state (same payment and outcome) or 409 (reused for something
+   else). `payment_callback.callback_id` is the primary key.
+3. The payment must be INITIATED (else 409).
+4. Records the callback, sets SUCCEEDED or FAILED, and moves the linked record with **guarded updates**
+   (`... WHERE status = 'PENDING'`). 0 rows changed -> 409 and the whole confirmation rolls back.
+5. Writes the notification event into the outbox with a deterministic idempotency key.
+- **Duplicates under concurrency**: `duplicateCallbacksAreAppliedExactlyOnce` sends 8 identical callbacks in parallel -> all 200,
+  one `payment_callback` row, one outbox event.
+- **Transaction**: payment status, business status, coupon release and outbox event commit together or not at all.
+
+#### POST /api/v1/payments/{paymentId}/refunds — customer
+Request `{"amount":100.00,"reason":"changed my mind","idempotencyKey":"refund-8d2c11aa"}` -> 201 refund.
+Flow: `PaymentController.refund()` -> `PaymentService.refund()` -> `insertRefund()`, `markPaymentRefundedAndReverseLinkedRecord()`
+(full refund only), `NotificationService.enqueue()` -> `payment_record`, `refund_record`, linked record, `outbox_event`.
+1. Locks the payment row `FOR UPDATE`; ownership check (404).
+2. **Idempotency**: same key, payment and amount -> returns the first refund; same key with a different amount -> 409.
+3. Only SUCCEEDED payments can be refunded (409).
+4. **Balance check**: refunds so far + requested amount must not exceed the payment (400 "exceeds the remaining payment balance").
+5. Inserts the refund. On a full refund the payment becomes REFUNDED and the recharge is REVERSED, the subscription CANCELLED or
+   the booking REFUNDED (seat released). Notification event to the outbox.
+- **Concurrency on the balance**: the payment row lock makes parallel refunds run one after the other, each seeing the previous
+  refunds. Test: `concurrentRefundsNeverExceedThePaymentAmount` (8 x 100 against 299 -> exactly 2 succeed).
+- **Double click**: `sameIdempotencyKeyRefundIsAppliedOnceUnderConcurrency` (6 parallel identical requests -> one refund, one event)
+  and `refundIdempotencyKeyReusedWithADifferentAmountIsRejected`.
+
+#### GET /api/v1/payments/me — customer; GET /api/v1/payments?status= — agent/admin + PAYMENT_MONITOR
+Flow: `PaymentController.myPayments()/monitor()` -> `PaymentService.history()/monitor()` -> `payment_record`.
+
+#### Background job: PaymentExpiryJob
+Every minute it takes INITIATED payments older than the expiry time with `FOR UPDATE SKIP LOCKED` (two instances never process the
+same row), expires them and releases the linked seat, recharge and coupon.
+Test: `staleInitiatedPaymentsExpireAndReleaseTheirBusinessRecords`.
+
+### 5.5 Subscriptions (`SubscriptionController` -> `SubscriptionService`)
+
+| Endpoint | Who | Flow and interview angles |
+|---|---|---|
+| GET /api/v1/subscriptions/plans | any user | `plans()` -> active rows of `subscription_plan` |
+| POST /api/v1/subscriptions | customer | `purchase()` -> locks the `customer_profile` row (so the "already subscribed?" check cannot race), idempotency through the payment key `subscription-` + SHA-256, 409 for a second PENDING/ACTIVE subscription of the same plan, inserts `customer_subscription` (PENDING) and `payment_record` (INITIATED), applies the coupon. |
+| POST /api/v1/subscriptions/{id}/renew | customer | `renew()` -> locks the subscription row, idempotent per key, refuses while a renewal payment is already INITIATED. Test: `concurrentRenewalsWithDistinctKeysCreateASinglePendingPayment`. |
+| POST /api/v1/subscriptions/{id}/cancel | customer | `cancel()` -> locked row, status to CANCELLED, auto-renew off. |
+| GET /api/v1/subscriptions/{id}/entitlement | customer | `entitlement()` -> ACTIVE, inside the date window and paid. |
+| GET /api/v1/subscriptions/me | customer | `history()` |
+
+`SubscriptionExpiryJob` expires due subscriptions (rows locked `FOR UPDATE`, in batches) and sends reminder events through the outbox.
+
+### 5.6 Bookings (`BookingController` -> `BookingService`)
+
+| Endpoint | Who | Flow |
+|---|---|---|
+| GET /api/v1/bookings/catalogue?type=&query=&location= | any user | `catalogue()` -> `booking_catalog_item` |
+| GET /api/v1/bookings/catalogue/{itemId}/availability | any user | `availability()` -> capacity minus `booking_seat_claim` rows |
+| POST /api/v1/bookings | customer | `create()` -> see below |
+| GET /api/v1/bookings/me | customer | `history()` |
+| POST /api/v1/bookings/{bookingId}/cancel | customer | `cancel()` -> PENDING: payment FAILED and booking CANCELLED; CONFIRMED: refund row, payment REFUNDED, booking REFUNDED; seat claim deleted; outbox event |
+
+`POST /api/v1/bookings` request `{"catalogItemId":5,"seatOrSlot":"7","idempotencyKey":"bk-1a2b3c4d","couponCode":null}`:
+1. Locks the catalogue item, checks the idempotency key (same key -> same booking; same key for another seat -> 409), checks the
+   schedule is in the future and the seat is within capacity.
+2. Inserts `booking_record` (PENDING) and `booking_seat_claim`; a duplicate key on the seat primary key becomes 409.
+3. Inserts the INITIATED payment and applies the coupon.
+- **Concurrency**: the primary key `(catalog_item_id, seat_or_slot)` is the real guard. Test: `onlyOneCustomerWinsTheSameSeat`
+  (10 customers race for one seat -> exactly 1 wins).
+
+### 5.7 Streaming (`StreamingController` -> `StreamingService`)
+
+| Endpoint | Who | Controller.method -> service method |
+|---|---|---|
+| GET /api/v1/streaming/content | any user | `catalogue()` -> `catalogue()` |
+| GET /api/v1/streaming/content/{contentId} | any user | `details()` -> `details()` |
+| POST /api/v1/streaming/content/{contentId}/play | customer | `play()` -> `play()`: progress must be within the content length (400), needs an ACTIVE, paid, in-window subscription entitled to the content's category (403), writes `streaming_watch_history` |
+| GET /api/v1/streaming/history/me | customer | `history()` -> `watchHistory()` |
+| POST /api/v1/streaming/admin/content | admin + PLAN_MANAGE | `create()` -> `createContent()` (role checked by `requireAdmin`) |
+| PUT /api/v1/streaming/admin/content/{contentId} | admin + PLAN_MANAGE | `update()` -> `updateContent()` |
+
+Test: `enforcesStreamingEntitlementsAndSupportTicketIsolation`.
+
+### 5.8 Support tickets (`SupportController` -> `SupportService`)
+
+| Endpoint | Who | Controller.method -> service method |
+|---|---|---|
+| POST /api/v1/support/tickets | customer | `create()` -> `create()`: `support_ticket` (OPEN), `ticket_history`, outbox event |
+| GET /api/v1/support/tickets/me | customer | `myTickets()` -> `customerTickets()` |
+| GET /api/v1/support/tickets?status=&priority=&category=&page=&size=&sort= | agent + SUPPORT_MANAGE | `search()` -> `search()`; `sort` goes through a fixed `switch` to a column name, so it cannot inject SQL |
+| GET /api/v1/support/tickets/{id} | own customer or agent | `details()` -> `details()`; customers never see internal comments |
+| GET /api/v1/support/tickets/{id}/history | own customer or agent | `history()` -> `history()` |
+| POST /api/v1/support/tickets/{id}/comments | own customer or agent | `comment()` -> `comment()`; ticket locked, CLOSED -> 409 |
+| PUT /api/v1/support/tickets/{id}/assignment | agent + SUPPORT_MANAGE | `assign()` -> `assign()` |
+| PUT /api/v1/support/tickets/{id}/status | agent + SUPPORT_MANAGE | `transition()` -> `transition()` |
+
+- **403 vs 404**: the role is checked in the controller (`requireCustomer`, `requireAgent`, `requireCustomerOrAgent` -> 403).
+  Ownership is checked in the SQL, so another customer's ticket is 404.
+- **Optimistic locking**: the assignment body `{"agentUserId":7,"expectedVersion":3}` and status body
+  `{"status":"RESOLVED","expectedVersion":3}` accept the `version` the agent's screen loaded. `assign()` runs
+  `UPDATE ... WHERE id = ? AND version = ?`; 0 rows means someone else changed the ticket -> 409. `transition()` locks the row
+  `FOR UPDATE` (requests at the same instant run one after the other) **and** compares `expectedVersion` (this protects a decision
+  made on an old screen, which a row lock cannot do because the lock ends with each request). Without `expectedVersion` the old
+  last-write-wins behaviour stays. Test: `ticketUpdatesWithAStaleVersionAreRejected` (5 agents on version 0 -> 1 wins, 4 get 409).
+- **State machine**: the allowed transitions are listed in `transition()` (OPEN -> IN_PROGRESS/WAITING, ..., RESOLVED -> CLOSED).
+
+### 5.9 Coupons
+
+| Endpoint | Who | Flow |
+|---|---|---|
+| POST /api/v1/coupons/redeem | customer | `CouponController.redeem()` -> `AdminService.redeem()`: coupon `FOR UPDATE`, active window and limit checks, insert `coupon_redemption`, `usage_count + 1` |
+| POST /api/v1/coupons/validate | customer | see 5.2 |
+
+`UNIQUE (coupon_id, customer_id)` turns a second redemption into 409.
+
+### 5.10 Admin back office
+
+`AdminController` requires role ADMIN and **all** of CUSTOMER_MANAGE, PLAN_MANAGE, SUPPORT_MANAGE and PAYMENT_MONITOR
+(class-level `@PreAuthorize`). Every write is `@Transactional` and writes an `audit_event` row through `AuditService`.
+
+| Endpoint | AdminController.method -> AdminService.method | Tables |
+|---|---|---|
+| GET /api/v1/admin/recharge-plans | `rechargePlans()` -> `rechargePlans()` | recharge_plan |
+| POST /api/v1/admin/recharge-plans | `createRechargePlan()` -> `createRechargePlan()` | recharge_plan, cache evicted after commit |
+| PUT /api/v1/admin/recharge-plans/{planId} | `updateRechargePlan()` -> `updateRechargePlan()` | recharge_plan, cache evicted after commit |
+| GET /api/v1/admin/subscription-plans | `subscriptionPlans()` -> `subscriptionPlans()` | subscription_plan |
+| POST /api/v1/admin/subscription-plans | `createSubscriptionPlan()` -> `createSubscriptionPlan()` | subscription_plan |
+| PUT /api/v1/admin/subscription-plans/{planId} | `updateSubscriptionPlan()` -> `updateSubscriptionPlan()` | subscription_plan |
+| GET /api/v1/admin/offers | `offers()` -> `offers()` | offer, coupon |
+| POST /api/v1/admin/offers | `createOffer()` -> `createOffer()` | offer |
+| POST /api/v1/admin/offers/{offerId}/coupons | `createCoupon()` -> `createCoupon()` | coupon |
+| PUT /api/v1/admin/offers/{offerId}/active | `setOfferActive()` -> `offerActive()` | offer |
+| PUT /api/v1/admin/coupons/{couponId}/active | `setCouponActive()` -> `couponActive()` | coupon |
+| GET /api/v1/admin/support-agents | `supportAgents()` -> `supportAgents()` | app_user, user_role |
+| POST /api/v1/admin/support-agents | `createSupportAgent()` -> `createSupportAgent()` | app_user, user_role |
+| PUT /api/v1/admin/support-agents/{userId}/status | `updateSupportAgent()` -> `supportAgentStatus()` | app_user |
+| POST /api/v1/admin/users/{userId}/roles | `assignUserRole()` -> `userRole()` | user_role |
+| DELETE /api/v1/admin/users/{userId}/roles/{roleId} | `removeUserRole()` -> `removeUserRole()` | user_role |
+| GET /api/v1/admin/roles | `roles()` -> `rolesAndPermissions()` | app_role, role_permission |
+| POST /api/v1/admin/roles/{roleId}/permissions | `assignPermission()` -> `rolePermission()` | role_permission |
+| DELETE /api/v1/admin/roles/{roleId}/permissions/{permissionId} | `removePermission()` -> `removeRolePermission()` | role_permission |
+| PUT /api/v1/admin/customers/{customerId}/status | `updateCustomerStatus()` -> `customerStatus()` | customer_profile, app_user |
+| GET /api/v1/admin/bookings | `bookings()` -> `bookings()` | booking_record |
+| GET /api/v1/admin/audit | `audit()` -> `audit()` | audit_event |
+
+`AdminOperationsController` -> `AdminOperationsService`. ADMIN = role ADMIN + CUSTOMER_MANAGE + PLAN_MANAGE; MONITOR = role ADMIN
+or SUPPORT_AGENT + PAYMENT_MONITOR.
+
+| Endpoint | Who | Controller.method -> service method |
+|---|---|---|
+| GET /api/v1/admin/dashboard | ADMIN | `dashboard()` -> `dashboard()` |
+| GET /api/v1/admin/customers/{customerId} | agent/admin + CUSTOMER_READ | `customer()` -> `customerDetail()` |
+| GET /api/v1/admin/payments | MONITOR | `payments()` -> `payments()` (paged, filters) |
+| POST /api/v1/admin/payments/{paymentId}/reconcile | ADMIN | `reconcile()` -> `reconcile()` |
+| GET /api/v1/admin/refunds | MONITOR | `refunds()` -> `refunds()` |
+| GET /api/v1/admin/permissions | ADMIN | `permissions()` -> `permissions()` |
+| GET /api/v1/admin/streaming-content | ADMIN | `streamingContent()` -> `streamingContent()` |
+| PUT /api/v1/admin/streaming-content/{id} | ADMIN | `updateStreamingContent()` -> `updateStreamingContent()` |
+| GET /api/v1/admin/booking-items | ADMIN | `bookingItems()` -> `bookingItems()` |
+| POST /api/v1/admin/booking-items | ADMIN | `createBookingItem()` -> `createBookingItem()` |
+| PUT /api/v1/admin/booking-items/{id} | ADMIN | `updateBookingItem()` -> `updateBookingItem()` |
+
+**Reconcile** (body `{"outcome":"SUCCEEDED","note":"bank statement"}`): locks the payment, refuses if it is not waiting for
+reconciliation (409) or is a subscription payment (422), sets the outcome, moves the recharge or booking with guarded updates,
+releases the coupon on failure, and writes an outbox event and an audit row. A double click finds the payment already reconciled
+and gets 409. Test: `protectsAdminOperationsAndRedeemsCouponsOnce`.
+
+### 5.11 System
+
+| Endpoint | Who | Flow |
+|---|---|---|
+| GET /api/v1/system/status | public | `SystemStatusController.status()`: service name and time, no database call |
+| GET /actuator/health on each service port | public | Spring Boot Actuator; the gateway does not route `/actuator` |
+
+### 5.12 notification-service (`NotificationController` -> `NotificationStore`)
+
+| Endpoint | Who | Controller.method -> store method |
+|---|---|---|
+| GET /api/v1/notifications/me | CUSTOMER | `mine()` -> `history()`: the caller's newest 200 rows |
+| POST /api/v1/notifications/{id}/read | CUSTOMER | `markRead()` -> `markRead()`: `UPDATE ... WHERE id = ? AND user_id = ?`; another user's id -> 404 |
+| GET /api/v1/admin/notification-deliveries?status=&page=&size= | ADMIN/SUPPORT_AGENT + PAYMENT_MONITOR | `deliveries()` -> `deliveries()` (paged) |
+| GET /api/v1/admin/notifications/summary | same | `summary()` -> `summaryByStatus()` |
+| POST /api/v1/admin/notifications/retry | ADMIN | `retry()` -> `retryFailed()` (rows under `MAX_ATTEMPTS` = 5) |
+
+Kafka side, `NotificationEventListener.on()` -> `NotificationStore.accept()`:
+1. Ignores records whose `event-type` header is not `notification.requested` (other events may share the topic).
+2. Parses the JSON into `NotificationRequested`, which rejects a missing type, message or idempotency key.
+3. `INSERT ... ON CONFLICT (customer_id, idempotency_key) DO NOTHING RETURNING id`: atomic dedup, no check-then-insert race.
+4. New row -> `deliver()` (simulated provider, row locked `FOR UPDATE`). Duplicate -> counted and skipped.
+- **Retries and DLT**: `KafkaConsumerConfiguration` retries a failing record 3 times with back-off 1 s, 2 s, 4 s and then
+  publishes it to `connectone.events.v1.DLT`, so one bad record does not block the partition. Unparseable or invalid payloads
+  skip the retries because they can never succeed.
+- **Offsets** are committed only after the listener has processed the record, so a crash re-delivers it and step 3 absorbs the duplicate.
+- Tests: `KafkaRoundTripTests.storesEventsDeduplicatesRedeliveriesIgnoresForeignTypesAndParksPoisonMessages`,
+  `NotificationServiceTests.redeliveringTheSameEventCreatesOneNotification`, `concurrentDuplicateDeliveriesStillCreateOneRow`.
+
+## 6. Kafka topics and event flow
+
+| Topic | Producer | Consumer | Key | Headers |
+|---|---|---|---|---|
+| `connectone.events.v1` (3 partitions, created by `KafkaTopicsConfiguration`) | core-service `OutboxRelay` | notification-service `NotificationEventListener` | customer id | `event-type`, `correlation-id` |
+| `connectone.events.v1.DLT` | notification-service error handler | operators (manual replay) | same | original plus exception headers |
+
+Event `notification.requested`, schema `docs/events/notification-requested.v1.json`. Producers: `PaymentService`,
+`BookingService`, `SupportService`, `AdminOperationsService` and the subscription jobs, all through `NotificationService.enqueue()`
+-> `OutboxService.publish()`.
+
+```mermaid
+sequenceDiagram
+    participant S as PaymentService.confirm
+    participant DB as PostgreSQL (core)
+    participant R as OutboxRelay
+    participant K as Kafka
+    participant L as NotificationEventListener
+    participant N as PostgreSQL (notifications)
+    S->>DB: BEGIN; update payment + recharge; INSERT outbox_event; COMMIT
+    loop every 500 ms
+        R->>DB: SELECT ... WHERE published_at IS NULL FOR UPDATE SKIP LOCKED
+        R->>K: send(key = customer id) and wait for the ack (acks=all, idempotent producer)
+        R->>DB: UPDATE outbox_event SET published_at = now()
+    end
+    K->>L: record (may arrive more than once)
+    L->>N: INSERT ... ON CONFLICT (customer_id, idempotency_key) DO NOTHING
+```
+
+Why each step:
+- **Outbox write in the same transaction** (`OutboxService.publish` is `Propagation.MANDATORY`): no event without the business
+  change and no business change without the event. Test: `OutboxTests.eventIsWrittenInTheCallersTransactionAndRolledBackWithIt`.
+- **Publisher retry**: when Kafka is down the send fails, the relay's transaction rolls back, the rows stay unpublished and the next
+  run sends them; the API is not affected. Test: `OutboxTests.kafkaOutageLeavesRowsUnpublishedAndTheyAreSentAfterRecovery`.
+- **At-least-once**: a failure in the middle of a batch also rolls back the `published_at` of rows Kafka already has, so they are
+  sent again and the consumer deduplicates them. Test: `OutboxTests.failureInTheMiddleOfABatchResendsTheWholeBatchAtLeastOnce`.
+- **Ordering**: one key per customer -> one partition -> that customer's events stay in order (with one relay instance).
+- **Several core-service instances**: `SKIP LOCKED` means two relays never send the same row at the same time.
+
+## 7. Cross-cutting concerns
+
+- **Security flow**: `JwtAuthenticationFilter` reads `Authorization: Bearer ...`. No header -> anonymous, and protected URLs answer
+  **401** through the authentication entry point. An invalid, expired or revoked token -> 401 at once. A valid token -> roles become
+  `ROLE_*` authorities and permissions are added as they are. Missing role or permission -> **403** (`@PreAuthorize` or the
+  controller's `require...` checks). Another customer's data -> **404** from the ownership condition in the service SQL.
+- **Errors**: `ApiException(status, message)` for business errors. `ApiExceptionHandler` maps validation errors to 400,
+  `DataIntegrityViolationException` (unique, check, foreign key) to 409, and anything unexpected to 500 with a generic message
+  (the stack trace stays in the log).
+- **Transactions**: service write methods are `@Transactional`, read methods `readOnly = true`. An exception rolls back everything
+  in the method, outbox rows and coupon redemptions included.
+- **Caching**: only the public recharge-plan catalogue; fail-open; evicted after commit (5.3).
+- **Logging and audit**: log lines carry `correlationId` and `userId` from the MDC. Admin actions go to `audit_event`, customer
+  actions to `customer_activity`. `BusinessMetrics` counters and the gauge `connectone.outbox.pending` are exposed on
+  `/actuator/prometheus`.
+- **Configuration**: secrets come only from environment variables (`CONNECTONE_DB_PASSWORD`, `CONNECTONE_JWT_SECRET`, ...;
+  `.env.example` lists names only). `CONNECTONE_OUTBOX_RELAY`, `CONNECTONE_CACHE_TYPE` and `CONNECTONE_SEED_ENABLED` switch
+  features on and off.
+
+## 8. How to run
+
+Prerequisites: JDK 25, Docker, Node 22.
+
+```powershell
+.\scripts\dev-infra.ps1                     # PostgreSQL :5434, Redis :6380, Kafka :9092 (containers)
+.\scripts\start-all.ps1                     # gateway :18080 + core :18081 + notification :18082 on the host
+cd frontend; npm install; npm run dev       # http://localhost:5173
+docker compose up -d --build                # or the whole stack in containers: http://localhost:8081
+node scripts\smoke-events.mjs               # end to end: recharge -> outbox -> Kafka -> notification
+.\scripts\seed-dataset.ps1 -Reset           # optional large synthetic dataset (needs CONNECTONE_SEED_PASSWORD)
+```
+More detail: [docs/LOCAL_SETUP.md](docs/LOCAL_SETUP.md) and [docs/LOCAL_ENVIRONMENTS.md](docs/LOCAL_ENVIRONMENTS.md).
+
+## 9. How to test
+
+```bash
+./mvnw -B verify          # every module; Docker must be running (Testcontainers starts PostgreSQL 17 and Redis)
+./mvnw -B -pl services/core-service test -Dtest=PostgresConcurrencyAndConstraintTests
+cd frontend && npm test   # vitest
+```
+No local database or password is needed: `TestDatabaseConfiguration` starts one PostgreSQL container per test JVM and Flyway
+rebuilds the schema for each Spring context. CI (`.github/workflows/ci.yml`) runs the same `./mvnw -B verify`, the frontend
+checks and the Docker image builds.
+
+| Claim | Test that proves it |
+|---|---|
+| Outbox row commits and rolls back with the business change | `OutboxTests.eventIsWrittenInTheCallersTransactionAndRolledBackWithIt` |
+| Relay publishes in order, key = customer, marks rows published | `OutboxTests.relayPublishesInOrderWithTheCustomerAsKeyAndMarksRowsPublished` |
+| Kafka outage does not break the API; rows are retried | `OutboxTests.kafkaOutageLeavesRowsUnpublishedAndTheyAreSentAfterRecovery` |
+| At-least-once when a batch fails half-way | `OutboxTests.failureInTheMiddleOfABatchResendsTheWholeBatchAtLeastOnce` |
+| Consumer dedup, foreign events ignored, poison message to DLT | `KafkaRoundTripTests`, `NotificationServiceTests.redeliveringTheSameEventCreatesOneNotification`, `concurrentDuplicateDeliveriesStillCreateOneRow` |
+| Event contract matches what core publishes | `NotificationServiceTests.parsesTheExactEventCorePublishesAndToleratesNewFields`, `rejectsPayloadsMissingRequiredFields` |
+| Refunds never exceed the payment | `PostgresConcurrencyAndConstraintTests.concurrentRefundsNeverExceedThePaymentAmount` |
+| Refund idempotency | `sameIdempotencyKeyRefundIsAppliedOnceUnderConcurrency`, `refundIdempotencyKeyReusedWithADifferentAmountIsRejected` |
+| Payment callback idempotency | `duplicateCallbacksAreAppliedExactlyOnce` |
+| Recharge idempotency | `sameIdempotencyKeyRechargeCreatesOnePaymentUnderConcurrency` |
+| One seat, one customer | `onlyOneCustomerWinsTheSameSeat` |
+| Coupon limit under concurrency; rollback on a bad coupon | `couponUsageLimitHoldsUnderConcurrentRedemption`, `invalidCouponRollsBackTheWholeCheckout` |
+| One pending renewal | `concurrentRenewalsWithDistinctKeysCreateASinglePendingPayment` |
+| Optimistic locking | `ticketUpdatesWithAStaleVersionAreRejected` |
+| Disconnect ownership and race | `numbersCanOnlyBeDisconnectedByTheirOwnerAndNotDuringARecharge` |
+| Database constraints | `databaseConstraintsRejectInvalidRows` |
+| Payment expiry releases records | `staleInitiatedPaymentsExpireAndReleaseTheirBusinessRecords` |
+| 401 vs 403, roles, refresh rotation, logout | `ConnectOneApplicationTests.enforcesAuthenticationRolesAndRefreshTokenRevocation`, `logoutRevokesAccessAndRefreshTokenReuseRevokesRotatedAccess` |
+| OTP attempt limit and account lockout | `ConnectOneApplicationTests.enforcesOtpAttemptLimitAndTemporaryAccountLockout` |
+| Business flows end to end | `ConnectOneApplicationTests.processesRechargePaymentRefundAndSubscriptionTransitions`, `protectsSeatReservationsAndProcessesBookingPaymentAndCancellation` |
+| Redis cache, eviction, fail-open | `RedisCacheTests.servesTheCatalogueFromRedisUntilItIsEvicted`, `theApiFailsOpenAndServesFromPostgres` |
+| Gateway correlation id | `CorrelationIdFilterTest` |
+
+## 10. Not implemented / known limits
+
+- **No rate limiting** in the gateway or the services. Login and OTP brute force is limited only by the lockout and attempt counters.
+- **notification-service does not check token revocation**: a logged-out access token still works there until it expires
+  (at most 15 minutes); core-service rejects it immediately (training ticket CO-0070).
+- **Outbox ordering with several relays**: `SKIP LOCKED` prevents double sending, but two instances could publish one customer's
+  events out of order. The consumer does not depend on order today.
+- **The outbox table is never cleaned up**; the partial index keeps the relay fast.
+- **`payment_record.recharge_id` is not unique**: the code creates one payment per recharge, but the database would accept a second
+  one (the synthetic dataset contains such duplicates on purpose, ticket CO-0015).
+- **`version` columns** on other tables are incremented, but only support tickets use them for optimistic locking; everything else
+  relies on row locks and status-guarded updates.
+- **Simulated providers**: payments, OTP delivery and notification delivery are fakes.
+- **Redis has no circuit breaker**: while Redis is down each cached call still waits for the 300 ms connect timeout.
+- **CD is switched off**: `.github/workflows/cd.yml` only runs when the repository variable `ENABLE_CD` is `true`; AWS is not set up.
+- **Training backlog bugs left on purpose** ([docs/tickets/JIRA_BACKLOG.md](docs/tickets/JIRA_BACKLOG.md)), for example: CO-0027
+  phone number normalisation, CO-0028 an expired subscription is set ACTIVE on renew before payment, CO-0029 two coupon redemption
+  paths conflict, CO-0030 a started booking can still be refunded in full, CO-0031 ticket search returns no total count, CO-0032
+  the payment monitor returns a fixed 200 rows.
+
+## Further reading
+
+[docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md) (questions and answers) · [SYSTEM_OVERVIEW](docs/SYSTEM_OVERVIEW.md) ·
+[ARCHITECTURE](docs/ARCHITECTURE.md) · [DATABASE_DESIGN](docs/DATABASE_DESIGN.md) · [API_REFERENCE](docs/API_REFERENCE.md) ·
+[MICROSERVICES](docs/MICROSERVICES.md) · [TESTING_GUIDE](docs/TESTING_GUIDE.md) · [DEBUGGING_PLAYBOOK](docs/DEBUGGING_PLAYBOOK.md) ·
+[DEPLOYMENT_AND_OPERATIONS](docs/DEPLOYMENT_AND_OPERATIONS.md) · [DEVOPS_AWS](docs/DEVOPS_AWS.md) ·
+[KNOWN_LIMITATIONS](docs/KNOWN_LIMITATIONS.md) · [GIT_WORKFLOW](docs/GIT_WORKFLOW.md) · [CONTRIBUTING](CONTRIBUTING.md).
+`docs/_ANSWER_KEY.md` contains the root causes of the training tickets; open it only after attempting them.
 
 ## Safety
+
 ConnectOne uses only its own containers. Never touch `ai-lab-postgres` (5433). All data is synthetic.

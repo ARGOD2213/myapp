@@ -1,11 +1,13 @@
 package com.connectone.telecom.service;
 
-import java.util.List;
 import java.math.BigDecimal;
+import java.util.List;
 
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.connectone.common.cache.CacheConfiguration;
 import com.connectone.telecom.entity.RechargePlan;
 import com.connectone.telecom.repository.RechargePlanRepository;
 
@@ -19,9 +21,12 @@ public class RechargePlanService {
         this.rechargePlanRepository = rechargePlanRepository;
     }
 
-    @org.springframework.cache.annotation.Cacheable(
-            cacheNames = com.connectone.common.cache.CacheConfiguration.RECHARGE_PLANS,
-            key = "T(String).valueOf(#query) + '|' + #maxPrice + '|' + #maxValidityDays + '|' + #minDataAllowanceMb")
+    /**
+     * Read-mostly catalogue, so it is cached (Redis when spring.cache.type=redis). The cache key is Spring's default
+     * key: all four filter values together, nulls included. Admin plan edits evict the whole cache after their
+     * transaction commits (see PlanCatalogueCache), so the next read loads the new values from PostgreSQL.
+     */
+    @Cacheable(cacheNames = CacheConfiguration.RECHARGE_PLANS)
     public List<RechargePlan> searchAvailable(
             String query,
             BigDecimal maxPrice,

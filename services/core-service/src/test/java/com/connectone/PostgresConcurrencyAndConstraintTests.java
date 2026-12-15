@@ -32,12 +32,14 @@ import com.connectone.payment.dto.PaymentDtos.RefundRequest;
 import com.connectone.payment.service.PaymentExpiryJob;
 import com.connectone.payment.service.PaymentService;
 import com.connectone.subscription.service.SubscriptionService;
+import com.connectone.support.dto.SupportDtos.AssignmentRequest;
+import com.connectone.support.service.SupportService;
 import com.connectone.telecom.service.RechargeService;
 
 /**
- * PostgreSQL integration tests (database connectone_test). They call the services directly and race them from
- * many threads: these are the guarantees (row locks, unique indexes, CHECK/FK constraints, rollbacks) that H2
- * could not prove. Run with scripts/test.ps1.
+ * PostgreSQL integration tests (Testcontainers PostgreSQL 17). They call the services directly and race them from
+ * many threads: these are the guarantees (row locks, optimistic version checks, unique indexes, CHECK/FK constraints,
+ * rollbacks) that only a real database can prove.
  */
 @Tag("postgres")
 @SpringBootTest
@@ -51,6 +53,7 @@ class PostgresConcurrencyAndConstraintTests {
     @Autowired BookingService bookings;
     @Autowired SubscriptionService subscriptions;
     @Autowired PaymentExpiryJob expiryJob;
+    @Autowired SupportService support;
 
     // ------------------------------------------------------------------ fixtures
     record Customer(long userId, long customerId, long mobileId) {
@@ -180,10 +183,78 @@ class PostgresConcurrencyAndConstraintTests {
         }
         Outcome outcome = race(work);
 
-        // Whatever the losers return, the database must still contain exactly one recharge and one payment.
+        // The mobile_number row lock makes the requests run one after another, so every retry finds the first
+        // recharge and returns it: all 6 answer 200 and the database holds exactly one recharge and one payment.
+        assertThat(outcome.unexpected).isEmpty();
+        assertThat(outcome.ok.get()).isEqualTo(6);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM recharge_transaction WHERE idempotency_key = ?", Integer.class, key)).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM payment_record WHERE customer_id = ?", Integer.class, c.customerId())).isEqualTo(1);
-        assertThat(outcome.ok.get()).isGreaterThanOrEqualTo(1);
+    }
+
+    @Test
+    void sameIdempotencyKeyRefundIsAppliedOnceUnderConcurrency() throws Exception {
+        Customer c = customer();
+        long paymentId = succeededRechargePayment(c);   // 299.00
+        String key = "refund-" + UUID.randomUUID();
+        List<Callable<Object>> work = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            work.add(() -> payments.refund(c.userId(), paymentId, new RefundRequest(new BigDecimal("50.00"), "double click", key)));
+        }
+        Outcome outcome = race(work);
+
+        // A double-clicked refund button must refund once: every request gets the same refund back.
+        assertThat(outcome.unexpected).isEmpty();
+        assertThat(outcome.ok.get()).isEqualTo(6);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refund_record WHERE payment_id = ?", Integer.class, paymentId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT SUM(amount) FROM refund_record WHERE payment_id = ?", BigDecimal.class, paymentId))
+                .isEqualByComparingTo("50.00");
+        // and one REFUND_SUCCEEDED event in the outbox (the notification is not sent six times)
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM outbox_event WHERE payload->>'idempotencyKey' = ?", Integer.class, "refund-" + key))
+                .isEqualTo(1);
+    }
+
+    @Test
+    void refundIdempotencyKeyReusedWithADifferentAmountIsRejected() {
+        Customer c = customer();
+        long paymentId = succeededRechargePayment(c);
+        String key = "refund-" + UUID.randomUUID();
+        payments.refund(c.userId(), paymentId, new RefundRequest(new BigDecimal("10.00"), "first", key));
+
+        assertThatThrownBy(() -> payments.refund(c.userId(), paymentId, new RefundRequest(new BigDecimal("20.00"), "second", key)))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.getStatus().value()).isEqualTo(409));
+    }
+
+    @Test
+    void ticketUpdatesWithAStaleVersionAreRejected() throws Exception {
+        Customer c = customer();
+        long agent = jdbc.queryForObject("SELECT id FROM app_user WHERE email = 'seed-support@connectone.local'", Long.class);
+        long ticket = jdbc.queryForObject(
+                "INSERT INTO support_ticket (ticket_code, customer_id, subject, description, category, priority, status) "
+                        + "VALUES (?, ?, 's', 'd', 'BILLING', 'NORMAL', 'OPEN') RETURNING id", Long.class,
+                "TKT-" + UUID.randomUUID().toString().substring(0, 12), c.customerId());
+
+        // Five agents read version 0 and assign at the same time: only the first write wins, the rest get 409.
+        List<Callable<Object>> work = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            work.add(() -> {
+                support.assign(agent, ticket, new AssignmentRequest(agent, 0L));
+                return null;
+            });
+        }
+        Outcome outcome = race(work);
+        assertThat(outcome.unexpected).isEmpty();
+        assertThat(outcome.ok.get()).isEqualTo(1);
+        assertThat(outcome.statuses).containsOnly(409);
+        assertThat(jdbc.queryForObject("SELECT version FROM support_ticket WHERE id = ?", Long.class, ticket)).isEqualTo(1L);
+
+        // A status change based on the old screen (version 0) is rejected; with the current version it succeeds.
+        assertThatThrownBy(() -> support.transition(agent, ticket, "IN_PROGRESS", 0L))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.getStatus().value()).isEqualTo(409));
+        support.transition(agent, ticket, "IN_PROGRESS", 1L);
+        assertThat(jdbc.queryForObject("SELECT status FROM support_ticket WHERE id = ?", String.class, ticket)).isEqualTo("IN_PROGRESS");
+        // without expectedVersion the old behaviour stays (last write wins)
+        support.transition(agent, ticket, "WAITING", null);
+        assertThat(jdbc.queryForObject("SELECT version FROM support_ticket WHERE id = ?", Long.class, ticket)).isEqualTo(3L);
     }
 
     @Test

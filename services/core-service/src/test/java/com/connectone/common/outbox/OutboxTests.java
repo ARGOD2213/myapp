@@ -102,4 +102,37 @@ class OutboxTests {
         relay(kafkaThatAcknowledges()).relay();   // broker is back
         assertThat(jdbc.queryForObject("SELECT published_at IS NOT NULL FROM outbox_event WHERE payload->>'idempotencyKey' = ?", Boolean.class, key)).isTrue();
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void failureInTheMiddleOfABatchResendsTheWholeBatchAtLeastOnce() {
+        long customerId = customer();
+        String firstKey = "batch-1-" + UUID.randomUUID();
+        String secondKey = "batch-2-" + UUID.randomUUID();
+        tx.executeWithoutResult(status -> {
+            notifications.enqueue(customerId, "BATCH_TEST", "s", "m", firstKey);
+            notifications.enqueue(customerId, "BATCH_TEST", "s", "m", secondKey);
+        });
+        // Kafka acknowledges every record except the one carrying secondKey.
+        KafkaTemplate<String, String> flaky = mock(KafkaTemplate.class);
+        when(flaky.send(any(ProducerRecord.class))).thenAnswer(invocation -> {
+            ProducerRecord<String, String> record = invocation.getArgument(0);
+            if (record.value().contains(secondKey)) {
+                return CompletableFuture.failedFuture(new IllegalStateException("broker timeout"));
+            }
+            return CompletableFuture.completedFuture(mock(SendResult.class));
+        });
+
+        relay(flaky).relay();
+
+        // The batch transaction rolled back, so the first row is NOT marked published although Kafka already has it:
+        // it will be sent again (a duplicate), which the consumer's unique key turns into a no-op.
+        String unpublished = "SELECT published_at IS NULL FROM outbox_event WHERE payload->>'idempotencyKey' = ?";
+        assertThat(jdbc.queryForObject(unpublished, Boolean.class, firstKey)).isTrue();
+        assertThat(jdbc.queryForObject(unpublished, Boolean.class, secondKey)).isTrue();
+
+        relay(kafkaThatAcknowledges()).relay();
+        assertThat(jdbc.queryForObject(unpublished, Boolean.class, firstKey)).isFalse();
+        assertThat(jdbc.queryForObject(unpublished, Boolean.class, secondKey)).isFalse();
+    }
 }

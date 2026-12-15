@@ -151,7 +151,22 @@ on every core-service request. Refresh tokens are stored hashed and rotated on e
 session of that user. Known gap: notification-service only checks the signature.
 
 **Q: Brute force?**
-Login: 5 failures lock the account for 15 minutes, counted under a row lock. OTP: 5 attempts per challenge. There is no rate limiting.
+Login: 5 failures lock the account for 15 minutes, counted under a row lock. OTP: 5 attempts per challenge. On top of that, when
+rate limiting is on, `/api/v1/auth/**` allows 20 requests per minute per client IP (429 + `Retry-After` after that).
+
+**Q: How does the rate limiter work, and why not in the gateway?**
+`RateLimitFilter` (inside the security chain, after the JWT filter) picks a bucket: auth endpoints per IP, logged-in callers per
+user id, other anonymous calls per IP. `RateLimiter` keeps a fixed-window counter in Redis: `SET key 0 EX ttl NX` then `INCR key`.
+`INCR` is atomic, so several core-service instances share one exact count. It lives in core-service because the gateway has no
+Redis client and adding one meant a new dependency. Tests: `RateLimitTests`, `RateLimiterTest`.
+
+**Q: What if Redis is down?**
+Configurable. Default fail-open: requests go through, because a limiter outage should not take the API down. `fail-open: false`
+answers 503. Either way the limiter stops calling Redis for 10 seconds after an error, so requests do not each pay the timeout.
+
+**Q: Weakness of a fixed window?**
+A client can send the full limit at the end of one window and again at the start of the next: up to 2x in a short burst. A sliding
+window log or token bucket fixes it (usually a small Lua script so the read and write stay atomic).
 
 ## Testing
 
@@ -170,7 +185,7 @@ for the real consumer, the dedup, the foreign-event filter and the dead-letter t
 
 ## Honest limits to mention
 
-- No rate limiting; notification-service ignores token revocation.
+- Rate limiting is a basic fixed window in core-service only; notification-service ignores token revocation.
 - Outbox order can break with several relays; published outbox rows are never deleted.
 - The one-success-per-recharge index is skipped on databases that already hold duplicates (and the training dataset drops it).
 - Only support tickets use the `version` column for optimistic locking.

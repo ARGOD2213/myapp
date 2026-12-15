@@ -83,6 +83,7 @@ public class ApiExceptionHandler {
             case 403 -> "AUTHORIZATION";
             case 404 -> "NOT_FOUND";
             case 409, 422 -> "CONFLICT";
+            case 429 -> "RATE_LIMITED";
             default -> status >= 500 ? "INTERNAL" : "BUSINESS_RULE";
         };
     }

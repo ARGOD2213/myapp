@@ -16,13 +16,13 @@ Honest list of what is simulated, missing, or deliberately imperfect. Nothing he
 
 - **Remaining monolith.** Only notifications have been extracted (docs/MICROSERVICES.md). Payments, booking, subscriptions, support, streaming and identity still live in core-service and share one database.
 - **Automatic subscription renewal charging.** `autoRenew` is stored; nothing charges it. Expiry and reminders run in one instance only.
-- Password reset / account recovery, e-mail verification, privacy/deletion flows, MFA, rate limiting on public endpoints.
+- Password reset / account recovery, e-mail verification, privacy/deletion flows, MFA. (Rate limiting exists in core-service only: fixed window in Redis, off by default outside docker-compose.)
 - Multi-instance safety for `SubscriptionExpiryJob` and the notification retry job (the payment-expiry job uses `SKIP LOCKED`).
 - Real hosting for video, partner booking inventory, tax/invoicing, multi-currency (INR only).
 
 ## Microservices (current state)
 - **Kafka** (KRaft, single broker, replication factor 1) is used only for domain events from core to notification-service; no TLS/auth, no schema registry (the contract is `docs/events/*.json` + contract tests).
-- **Gateway** has no rate limiting, circuit breaker or authentication of its own (tickets CO-0066, CO-0067); it runs on Boot 4.0.9 because Spring Cloud for Boot 4.1 is only a release candidate.
+- **Gateway** has no rate limiting (it is done in core-service, see README 7.1), circuit breaker or authentication of its own (tickets CO-0066, CO-0067); it runs on Boot 4.0.9 because Spring Cloud for Boot 4.1 is only a release candidate.
 - **notification-service** verifies JWT signature and expiry only; a token revoked at logout stays valid there until expiry (<= 15 min) (CO-0070).
 - **Outbox relay** publishes one record at a time inside a DB transaction; the failure mode is documented and measured (CO-0072).
 - **AWS Terraform and the CD workflow describe the pre-extraction topology** (core only). CD is disabled until `ENABLE_CD=true` (CO-0074). Compose, `deploy-local.ps1` and CI cover all services.

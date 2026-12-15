@@ -85,6 +85,16 @@ connectone:
     secret: ${CONNECTONE_JWT_SECRET:}
   otp:
     expose-code: true
+  rate-limit:
+    # Fixed-window limiter in Redis (RateLimiter/RateLimitFilter). Off by default because local development runs without
+    # Redis (cache type 'none'); docker-compose switches it on.
+    enabled: ${CONNECTONE_RATE_LIMIT_ENABLED:false}
+    window-seconds: 60
+    auth-limit: 20          # per client IP on /api/v1/auth/** (login, register, OTP, refresh)
+    user-limit: 120         # per user id for requests with a valid token
+    anonymous-limit: 60     # per client IP for other anonymous /api/** requests
+    fail-open: true         # Redis down: true = allow requests, false = answer 503
+    redis-retry-seconds: 10 # after a Redis error, skip Redis for this long
   seed:
     enabled: ${CONNECTONE_SEED_ENABLED:false}
     password: ${CONNECTONE_SEED_PASSWORD:}

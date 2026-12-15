@@ -65,6 +65,7 @@ services:
       <<: *java-env
       SPRING_DATASOURCE_URL: ${CORE_DB_URL:-jdbc:postgresql://postgres:5432/connectone_dev}
       CONNECTONE_CACHE_TYPE: redis
+      CONNECTONE_RATE_LIMIT_ENABLED: "true"
       CONNECTONE_REDIS_HOST: redis
       CONNECTONE_REDIS_PORT: "6379"
       JAVA_TOOL_OPTIONS: -Xmx320m -Duser.timezone=UTC

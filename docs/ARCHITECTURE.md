@@ -50,6 +50,8 @@ navigate. `common` depends on nothing in the business modules.
 1. `CorrelationIdFilter` (highest precedence) accepts or generates `X-Correlation-Id`, puts it in the MDC, echoes it on the response.
 2. Spring Security filter chain: `JwtAuthenticationFilter` validates the bearer token (signature, expiry, revocation list in
    `access_token_revocation`), builds `ConnectOnePrincipal(userId,email,roles,permissions)` and puts `userId` in the MDC.
+   Then `RateLimitFilter` (when `connectone.rate-limit.enabled=true`) counts the request in Redis and may answer 429 with
+   `Retry-After` (README section 7.1).
 3. Authorization: `authorizeHttpRequests` (public: `/api/v1/auth/**`, `/api/v1/recharge-plans`, `/api/v1/system/status`,
    `/actuator/health/**`; `/actuator/**` = ADMIN) then method security `@PreAuthorize` on controllers.
 4. Controller binds/validates the DTO (`@Valid`), calls one service method.

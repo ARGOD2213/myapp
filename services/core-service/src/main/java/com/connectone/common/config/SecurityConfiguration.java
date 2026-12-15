@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.Map;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
@@ -21,6 +22,8 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 import org.slf4j.MDC;
 
 import com.connectone.common.exception.ApiExceptionHandler;
+import com.connectone.common.ratelimit.RateLimitFilter;
+import com.connectone.common.ratelimit.RateLimiter;
 import com.connectone.common.web.CorrelationIdFilter;
 
 import tools.jackson.databind.ObjectMapper;
@@ -56,7 +59,14 @@ public class SecurityConfiguration {
             HttpSecurity http,
             JwtAuthenticationFilter jwtAuthenticationFilter,
             AuthenticationEntryPoint authenticationEntryPoint,
-            AccessDeniedHandler accessDeniedHandler) throws Exception {
+            AccessDeniedHandler accessDeniedHandler,
+            RateLimiter rateLimiter,
+            ObjectMapper objectMapper,
+            @Value("${connectone.rate-limit.auth-limit:20}") int authLimit,
+            @Value("${connectone.rate-limit.user-limit:120}") int userLimit,
+            @Value("${connectone.rate-limit.anonymous-limit:60}") int anonymousLimit) throws Exception {
+        // Runs after the JWT filter so it can count per user id; created with new so it is not also a servlet filter.
+        RateLimitFilter rateLimitFilter = new RateLimitFilter(rateLimiter, objectMapper, authLimit, userLimit, anonymousLimit);
         return http
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
@@ -71,6 +81,7 @@ public class SecurityConfiguration {
                         .requestMatchers("/actuator/**").hasRole("ADMIN")
                         .anyRequest().authenticated())
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(rateLimitFilter, JwtAuthenticationFilter.class)
                 .build();
     }
 

@@ -84,7 +84,8 @@ services/
       cache/       CacheConfiguration (fail-open Redis), PlanCatalogueCache (evict after commit)
       audit/       AuditService           web/  CorrelationIdFilter, SystemStatusController
       database/    GeneratedKeySupport, JdbcRowSupport      metrics/  BusinessMetrics
-  core-service/src/main/resources/db/migration/   V1..V7 Flyway scripts (V7 adds outbox_event)
+      ratelimit/   RateLimiter (fixed-window counter in Redis), RateLimitFilter (429 + Retry-After)
+  core-service/src/main/resources/db/migration/   V1..V8 Flyway scripts (V7 adds outbox_event, V8 one success per recharge)
   notification-service/src/main/java/com/connectone/notification/
     messaging/     NotificationEventListener (Kafka consumer), KafkaConsumerConfiguration (retries + DLT)
     service/       NotificationStore (all SQL), NotificationRequested (event contract)
@@ -493,12 +494,43 @@ Why each step:
 - **Transactions**: service write methods are `@Transactional`, read methods `readOnly = true`. An exception rolls back everything
   in the method, outbox rows and coupon redemptions included.
 - **Caching**: only the public recharge-plan catalogue; fail-open; evicted after commit (5.3).
+- **Rate limiting** (core-service, `common/ratelimit`): see 7.1.
 - **Logging and audit**: log lines carry `correlationId` and `userId` from the MDC. Admin actions go to `audit_event`, customer
   actions to `customer_activity`. `BusinessMetrics` counters and the gauge `connectone.outbox.pending` are exposed on
   `/actuator/prometheus`.
 - **Configuration**: secrets come only from environment variables (`CONNECTONE_DB_PASSWORD`, `CONNECTONE_JWT_SECRET`, ...;
   `.env.example` lists names only). `CONNECTONE_OUTBOX_RELAY`, `CONNECTONE_CACHE_TYPE` and `CONNECTONE_SEED_ENABLED` switch
   features on and off.
+
+### 7.1 Rate limiting (`RateLimitFilter` -> `RateLimiter` -> Redis)
+
+**Where and why there**: in core-service, not the gateway. The gateway has no Redis client, and adding one would be a new
+dependency; core-service already has Spring Data Redis for the catalogue cache. All `/api/**` traffic to core-service passes
+through it. notification-service endpoints (routed by the gateway directly to that service) are **not** limited.
+
+**Flow** for every `/api/**` request (switched on with `CONNECTONE_RATE_LIMIT_ENABLED=true`; docker-compose sets it):
+1. `SecurityConfiguration.securityFilterChain()` puts `RateLimitFilter` right after `JwtAuthenticationFilter`, so the caller is
+   already known. (It is created with `new`, not as a bean, so Spring Boot does not also register it as a servlet filter.)
+2. `RateLimitFilter.doFilterInternal()` picks the bucket and limit:
+   `/api/v1/auth/**` -> `auth:<client IP>` with `auth-limit` (20/min, the brute-force brake for login and OTP);
+   valid token -> `user:<user id>` with `user-limit` (120/min); other anonymous calls -> `ip:<client IP>` with `anonymous-limit` (60/min).
+3. `RateLimiter.check()` computes the window number (`now / window-seconds`) and runs two Redis commands on the key
+   `connectone:rate-limit:<bucket>:<window>`: `SET key 0 EX window+1 NX` (create the counter **with** its expiry, so it can never
+   live forever) and `INCR key` (atomic, so parallel requests on several instances never lose a count).
+4. Count above the limit -> **429** with `Retry-After: <seconds left in the window>` and the usual JSON error body
+   (`category: RATE_LIMITED`); the counter `connectone.rate_limit.rejected{bucket_type}` goes up. Otherwise the request goes on.
+
+**Interview angles**
+- **Algorithm**: fixed window. Simple and one key per caller per window; the known weakness is a burst at the window edge
+  (up to 2x the limit across two adjacent windows). A sliding window or token bucket would fix that at the cost of a Lua script.
+- **Concurrency**: no read-modify-write in Java; `INCR` is atomic inside Redis, so the count is exact across instances.
+- **Redis down**: `fail-open: true` (default) -> requests are **allowed** (a limiter outage must not be an API outage);
+  `fail-open: false` -> **503** with `Retry-After`. After a Redis error the limiter skips Redis for `redis-retry-seconds` (10 s),
+  so requests do not each wait for the 300 ms Redis connect timeout.
+- **Client IP**: `request.getRemoteAddr()`. With `server.forward-headers-strategy: framework` that comes from `X-Forwarded-For`,
+  which only a trusted proxy should set; behind the gateway, per-IP buckets are only as good as the forwarded header.
+- **Tests**: `RateLimiterTest` (window maths, Retry-After, fail-open with back-off, fail-closed 503, disabled = no Redis call),
+  `RateLimitTests` (real Redis + full filter chain: anonymous 429 with Retry-After, separate auth limit, per-user budget across IPs).
 
 ## 8. How to run
 
@@ -550,10 +582,12 @@ checks and the Docker image builds.
 | Business flows end to end | `ConnectOneApplicationTests.processesRechargePaymentRefundAndSubscriptionTransitions`, `protectsSeatReservationsAndProcessesBookingPaymentAndCancellation` |
 | Redis cache, eviction, fail-open | `RedisCacheTests.servesTheCatalogueFromRedisUntilItIsEvicted`, `theApiFailsOpenAndServesFromPostgres` |
 | Gateway correlation id | `CorrelationIdFilterTest` |
+| Rate limiting: 429 + Retry-After, per user / per IP / auth buckets, Redis-down behaviour | `RateLimitTests`, `RateLimiterTest` |
 
 ## 10. Not implemented / known limits
 
-- **No rate limiting** in the gateway or the services. Login and OTP brute force is limited only by the lockout and attempt counters.
+- **Rate limiting is basic**: fixed window (edge bursts up to 2x), only in core-service (notification-service endpoints are not
+  limited), not per route, off by default outside docker-compose, and per-IP buckets trust `X-Forwarded-For`.
 - **notification-service does not check token revocation**: a logged-out access token still works there until it expires
   (at most 15 minutes); core-service rejects it immediately (training ticket CO-0070).
 - **Outbox ordering with several relays**: `SKIP LOCKED` prevents double sending, but two instances could publish one customer's
